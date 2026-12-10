@@ -38,7 +38,9 @@ DEFAULT_KEEP_RELEASES = 2
 DEFAULT_BACKEND_HOST = "127.0.0.1"
 DEFAULT_BACKEND_PORT = 8765
 DEFAULT_CLIENT_PORT = 47891
-DEFAULT_HEALTH_TIMEOUT = 15.0
+DEFAULT_HEALTH_TIMEOUT = 25.0
+
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 REQUIRED_FEISHU_IM_SCOPES: tuple[str, ...] = (
     "im:chat:read",
@@ -717,7 +719,7 @@ def _resolve_base_python(venv_python: Path) -> Path | None:
 def http_get_json(url: str, timeout: float = 2.0) -> dict[str, Any] | None:
     req = urllib.request.Request(url, headers={"User-Agent": f"focus-ctl/{CTL_VERSION}"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             if resp.status != 200:
                 return None
             data = json.loads(resp.read().decode("utf-8"))
@@ -738,7 +740,7 @@ def http_post_json(url: str, payload: dict[str, Any], timeout: float = 5.0) -> d
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", errors="replace")[:300]
@@ -807,6 +809,7 @@ def build_launchagent_plists(paths: RuntimePaths) -> dict[str, dict[str, Any]]:
         "ProgramArguments": backend_args,
         "RunAtLoad": True,
         "KeepAlive": True,
+        "ThrottleInterval": 2,
         "StandardOutPath": str(paths.data_dir / "backend.stdout.log"),
         "StandardErrorPath": str(paths.data_dir / "backend.stderr.log"),
         "EnvironmentVariables": {
