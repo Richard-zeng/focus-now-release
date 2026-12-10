@@ -12,7 +12,8 @@ description: Install, configure, troubleshoot, customize, update, or uninstall F
 1. **绝不覆盖个人配置**：用户配置位于 `~/.focus-now/config/`，日志位于 `~/.focus-now/data/`，程序版本位于 `~/.focus-now/releases/`（通过 `~/.focus-now/current` 原子软链切换）。所有安装与升级操作严禁破坏 `~/.focus-now/config/` 中已有内容。
 2. **所有安装、启停、更新、回滚均委托给 `~/.focus-now/bin/focus-ctl`**：不要手工拼凑 `launchctl` 或替换 `.app` 目录。
 3. **只读边界与凭证安全**：Focus-Now 对飞书全程只读，绝不代发消息；禁止在终端或回复中明文打印任何 `appSecret`、`accessToken` 或用户 API Key。
-4. **飞书授权采用 Split-Flow**：只要命令输出 `verification_url` 或 `console_url`，必须先调用 `lark-cli auth qrcode` 生成二维码（优先 PNG `--output`，无法展示图片时加 `--ascii`），将**原始未修改 URL 在前、二维码在后**发给用户并暂停等待确认，用户回复「已授权」后再由你执行 `--device-code` 完成换取。
+4. **严禁扫描或递归遍历用户主目录（macOS 防权限弹窗铁律）**：**绝对禁止**执行 `find ~`、`find /Users`、`ls -R ~`、`grep -r ~`、`mdfind` 或在 `$HOME` 下执行任何递归搜索命令。在 macOS（特别是飞书内置 AI / 桌面端 AI 沙箱中）遍历 `~` 会立刻踩进 `~/Music`、`~/Pictures`、`~/Desktop`、`~/Documents` 触发一连串系统隐私权限弹窗。所有环境探测**只允许调用 `~/.focus-now/bin/focus-ctl doctor --json`**，或精准检查单个已知路径（如 `command -v uv`、`ls -d ~/.codex/skills`）。
+5. **飞书授权采用 Split-Flow**：只要命令输出 `verification_url` 或 `console_url`，必须先调用 `lark-cli auth qrcode` 生成二维码（优先 PNG `--output`，无法展示图片时加 `--ascii`），将**原始未修改 URL 在前、二维码在后**发给用户并暂停等待确认，用户回复「已授权」后再由你执行 `--device-code` 完成换取。
 
 默认公开分发库：`Richard-zeng/focus-now-release`（如用户指定了自定义仓库，通过环境变量 `FOCUS_NOW_DIST_REPO` 覆盖）。
 
@@ -84,13 +85,15 @@ Focus-Now 需要以下 4 个最小只读 IM Scope：
 
 ### 第 4 步：Stage 2 判定大模型配置（优先复用 `traex`）
 
-1. 若 `doctor --json` 显示 `traex.installed == true`：
-   - 快速验证 `traex` 可正常调用；若已登录，直接确认写入默认 `traex` 配置（免 API Key）：
+**直接读取第 2 步 `doctor --json` 中的 `traex.installed` 与 `traex.ready` 字段即可，不要自己搜索文件系统或遍历主目录寻找配置文件**：
+
+1. 若 `traex.ready == true`（本机已安装且 `traex login status` 已登录）：
+   - 直接写入默认 `traex` 配置（免 API Key、零费用），无需额外测试或搜索：
      ```bash
      ~/.focus-now/bin/focus-ctl init-config --llm-provider traex --update-llm
      ```
-2. 若未安装 `traex` 或未登录，向用户提供简洁二选一：
-   - **选项 A（免 Key 推荐）**：引导安装并登录本机 `traex` CLI，然后执行 `--llm-provider traex --update-llm`；
+2. 若 `traex.installed == true` 但 `traex.ready == false`（已装未登录），或 `traex.installed == false`，向用户提供简洁二选一：
+   - **选项 A（免 Key 推荐）**：引导用户在终端执行 `traex login`（如未装先装 `traex`），登录完成后用 `~/.focus-now/bin/focus-ctl doctor --json` 确认 `traex.ready == true`，再执行 `--llm-provider traex --update-llm`；
    - **选项 B（自定义 OpenAI 兼容 API）**：请用户提供 `base_url`（如 `https://api.deepseek.com/v1` 或火山方舟接口）、`model` 和 `api_key`，执行：
      ```bash
      ~/.focus-now/bin/focus-ctl init-config \

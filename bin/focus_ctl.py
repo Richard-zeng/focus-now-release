@@ -379,6 +379,20 @@ def find_uv_bin() -> str:
     return found
 
 
+_EPHEMERAL_PATH_MARKERS: tuple[str, ...] = (
+    "/LarkShell/",
+    "sandbox_runtime",
+    "sandbox_envs_dir",
+    "connector_runtime",
+    "/var/folders/",
+)
+
+
+def _is_ephemeral_sandbox_dir(path_str: str) -> bool:
+    lowered = path_str.lower()
+    return any(marker.lower() in lowered for marker in _EPHEMERAL_PATH_MARKERS)
+
+
 def discover_runtime_path() -> str:
     """Build a reliable PATH for macOS LaunchAgents covering uv, lark-cli, node, and traex."""
     dirs: list[str] = []
@@ -387,7 +401,9 @@ def discover_runtime_path() -> str:
         if not raw:
             return
         d = str(Path(raw).expanduser())
-        if d and d not in dirs and Path(d).is_dir():
+        if not d or _is_ephemeral_sandbox_dir(d):
+            return
+        if d not in dirs and Path(d).is_dir():
             dirs.append(d)
 
     for tool in ("uv", "lark-cli", "node", "npm", "traex", "traecli"):
@@ -398,6 +414,7 @@ def discover_runtime_path() -> str:
     for common in (
         "~/.focus-now/bin",
         "~/.local/bin",
+        "~/.npm-global/bin",
         "~/.cargo/bin",
         "~/.volta/bin",
         "/opt/homebrew/bin",
@@ -1093,7 +1110,10 @@ def _restore_ctl_backup(paths: RuntimePaths, backup: Path | None) -> None:
 
 
 def probe_lark_cli() -> dict[str, Any]:
-    lark_bin = find_executable("lark-cli", ("/opt/homebrew/bin/lark-cli", "/usr/local/bin/lark-cli"))
+    lark_bin = find_executable(
+        "lark-cli",
+        ("~/.npm-global/bin/lark-cli", "/opt/homebrew/bin/lark-cli", "/usr/local/bin/lark-cli"),
+    )
     if not lark_bin:
         return {
             "installed": False,
@@ -1166,13 +1186,43 @@ def probe_lark_cli() -> dict[str, Any]:
 
 
 def probe_traex_cli() -> dict[str, Any]:
-    traex_bin = find_executable("traex", ("~/.local/bin/traex", "/opt/homebrew/bin/traex", "/usr/local/bin/traex"))
+    traex_bin = find_executable(
+        "traex",
+        ("~/.local/bin/traex", "/opt/homebrew/bin/traex", "/usr/local/bin/traex"),
+    )
     if not traex_bin:
-        traex_bin = find_executable("traecli")
-    return {
-        "installed": bool(traex_bin),
-        "path": traex_bin,
-    }
+        traex_bin = find_executable("traecli", ("~/.local/bin/traecli", "/opt/homebrew/bin/traecli"))
+    if not traex_bin:
+        return {
+            "installed": False,
+            "ready": False,
+            "path": None,
+            "status": "not_installed",
+        }
+    try:
+        res = subprocess.run(
+            [traex_bin, "login", "status"],
+            cwd=tempfile.gettempdir(),
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        raw_out = (res.stdout or res.stderr or "").strip()
+        lowered = raw_out.lower()
+        ready = res.returncode == 0 and "logged in" in lowered and "not logged in" not in lowered
+        return {
+            "installed": True,
+            "ready": ready,
+            "path": traex_bin,
+            "status": raw_out or ("logged_in" if ready else "not_logged_in"),
+        }
+    except Exception as exc:
+        return {
+            "installed": True,
+            "ready": False,
+            "path": traex_bin,
+            "status": f"probe_error: {exc}",
+        }
 
 
 def init_default_configs(
@@ -1286,7 +1336,8 @@ def init_default_configs(
     if force or update_llm or not llm_path.exists():
         chosen_provider = llm_provider.strip().lower()
         if chosen_provider == "auto":
-            chosen_provider = "traex" if probe_traex_cli()["installed"] else "deepseek"
+            traex_probe = probe_traex_cli()
+            chosen_provider = "traex" if (traex_probe["installed"] and traex_probe.get("ready")) else "deepseek"
 
         if chosen_provider in {"traex", "traecli"}:
             llm_yaml = "\n".join(
@@ -1723,7 +1774,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             f"  lark-cli:    {'READY' if lark_info['user_ready'] else 'NEEDS_AUTH'} "
             f"(missing_scopes={lark_info['missing_scopes']})"
         )
-        print(f"  traex:       {traex_info['path'] or 'not installed'}")
+        print(
+            f"  traex:       {'READY' if traex_info.get('ready') else ('NEEDS_LOGIN' if traex_info['installed'] else 'not installed')} "
+            f"({traex_info['path'] or '-'})"
+        )
         print(f"  Backend:     {'OK v' + str(backend_health.get('version')) if backend_health else 'OFFLINE'}")
         print(f"  macOS App:   {'OK v' + str(client_health.get('app_version')) if client_health else 'OFFLINE'}")
         print(f"  Auto-Update: {'ON' if report['updater']['enabled'] else 'OFF'} (every {report['updater']['interval_seconds']}s)")
