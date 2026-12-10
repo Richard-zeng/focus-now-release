@@ -1,0 +1,9 @@
+# Stage 2 AI Judge 配置（OpenAI 兼容 HTTP 接口，如 DeepSeek / 火山方舟）
+provider: "__PROVIDER__"
+base_url: "__BASE_URL__"
+api_key: "__API_KEY__"
+model: "__MODEL__"
+timeout_seconds: 18.0
+max_tokens: 1536
+max_retries: 1
+structured_mode: "auto"

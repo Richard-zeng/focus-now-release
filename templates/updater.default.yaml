@@ -1,0 +1,6 @@
+# Focus-Now 自动更新配置（每 12 小时静默检查 GitHub Release）
+enabled: true
+interval_seconds: 43200
+dist_repo: "Richard-zeng/focus-now-release"
+keep_releases: 2
+defer_on_active_capsule: true

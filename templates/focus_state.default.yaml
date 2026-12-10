@@ -1,0 +1,3 @@
+# Focus-Now 运行时专注状态（normal | deep_focus | paused）
+mode: "normal"
+current_task: null

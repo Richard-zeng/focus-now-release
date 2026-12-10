@@ -1,0 +1,22 @@
+# Focus-Now Stage 1 确定性规则（默认通用模板）
+# 可在菜单栏直接添加/移除「特别关注人」，或随时通过 AI Skill 定制屏蔽群与关键词
+
+core_group_mention_pass: true
+
+vip_senders: []
+
+muted_bots:
+  - "考勤小助手"
+  - "打卡提醒"
+
+chat_rules: []
+
+keyword_rules:
+  - pattern: "P0"
+    is_regex: false
+    action: "allow"
+    priority: "P0"
+  - pattern: "(FATAL|线上故障|全站不可用|紧急回滚)"
+    is_regex: true
+    action: "allow"
+    priority: "P0"

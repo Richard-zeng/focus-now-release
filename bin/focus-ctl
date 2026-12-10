@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Focus-Now deterministic CLI shim.
+# Resolves a standalone Python 3.10+ interpreter without triggering Apple's Xcode CLT popup.
+
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+while [[ -L "$SCRIPT_SOURCE" ]]; do
+    DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+    SCRIPT_SOURCE="$(readlink "$SCRIPT_SOURCE")"
+    [[ "$SCRIPT_SOURCE" != /* ]] && SCRIPT_SOURCE="$DIR/$SCRIPT_SOURCE"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$SCRIPT_SOURCE")" && pwd)"
+FOCUS_HOME="${FOCUS_NOW_HOME:-$HOME/.focus-now}"
+CTL_PY="$SCRIPT_DIR/focus_ctl.py"
+
+if [[ ! -f "$CTL_PY" ]]; then
+    echo "[focus-ctl] Missing engine script: $CTL_PY" >&2
+    exit 1
+fi
+
+find_uv() {
+    local cand
+    for cand in \
+        "${FOCUS_NOW_UV:-}" \
+        "$(command -v uv 2>/dev/null || true)" \
+        "$HOME/.local/bin/uv" \
+        "$HOME/.cargo/bin/uv" \
+        "/opt/homebrew/bin/uv" \
+        "/usr/local/bin/uv"; do
+        if [[ -n "$cand" && -x "$cand" ]]; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+is_usable_python() {
+    local py="$1"
+    [[ -n "$py" && -x "$py" ]] || return 1
+    # Avoid macOS /usr/bin/python3 stub when Xcode CLT is not installed.
+    if [[ "$py" == "/usr/bin/python3" ]] && ! xcode-select -p >/dev/null 2>&1; then
+        return 1
+    fi
+    "$py" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) else 1)' >/dev/null 2>&1
+}
+
+resolve_python() {
+    local cand uv_bin found_py
+    # 1. Explicit override
+    if [[ -n "${FOCUS_NOW_PYTHON:-}" ]] && is_usable_python "$FOCUS_NOW_PYTHON"; then
+        printf '%s\n' "$FOCUS_NOW_PYTHON"
+        return 0
+    fi
+    # 2. Dedicated standalone runtime link (independent of current release symlink)
+    if [[ -x "$FOCUS_HOME/runtime/python" ]] && is_usable_python "$FOCUS_HOME/runtime/python"; then
+        printf '%s\n' "$FOCUS_HOME/runtime/python"
+        return 0
+    fi
+    # 3. uv-managed Python 3.12+ (standalone, no Xcode CLT required)
+    if uv_bin="$(find_uv)"; then
+        found_py="$("$uv_bin" python find '>=3.12' 2>/dev/null || "$uv_bin" python find '>=3.10' 2>/dev/null || true)"
+        if [[ -n "$found_py" ]] && is_usable_python "$found_py"; then
+            mkdir -p "$FOCUS_HOME/runtime"
+            ln -sfn "$found_py" "$FOCUS_HOME/runtime/python" 2>/dev/null || true
+            printf '%s\n' "$found_py"
+            return 0
+        fi
+    fi
+    # 4. Active backend venv python
+    if [[ -x "$FOCUS_HOME/current/backend/.venv/bin/python" ]] && is_usable_python "$FOCUS_HOME/current/backend/.venv/bin/python"; then
+        printf '%s\n' "$FOCUS_HOME/current/backend/.venv/bin/python"
+        return 0
+    fi
+    # 5. Homebrew / local / CLT python3
+    for cand in \
+        "/opt/homebrew/bin/python3" \
+        "/usr/local/bin/python3" \
+        "$(command -v python3 2>/dev/null || true)"; do
+        if [[ -n "$cand" ]] && is_usable_python "$cand"; then
+            printf '%s\n' "$cand"
+            return 0
+        fi
+    done
+    # 6. Auto-bootstrap standalone Python 3.12 via uv if available
+    if uv_bin="$(find_uv)"; then
+        echo "[focus-ctl] Bootstrapping standalone Python 3.12 via uv..." >&2
+        "$uv_bin" python install 3.12 >&2
+        found_py="$("$uv_bin" python find 3.12 2>/dev/null || true)"
+        if [[ -n "$found_py" ]] && is_usable_python "$found_py"; then
+            mkdir -p "$FOCUS_HOME/runtime"
+            ln -sfn "$found_py" "$FOCUS_HOME/runtime/python" 2>/dev/null || true
+            printf '%s\n' "$found_py"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+if ! PYTHON_BIN="$(resolve_python)"; then
+    echo "[focus-ctl] Could not find Python 3.10+ or uv." >&2
+    echo "Install uv first (no Xcode needed): curl -LsSf https://astral.sh/uv/install.sh | sh" >&2
+    exit 1
+fi
+
+exec "$PYTHON_BIN" "$CTL_PY" "$@"

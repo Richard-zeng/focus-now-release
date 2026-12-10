@@ -1,0 +1,9 @@
+# Stage 2 AI Judge 配置（默认本地 traex CLI，免 API Key）
+provider: "traex"
+model: "Seed-2.1-Turbo"
+cli_bin: "traex"
+cli_backend_variant: "standard"
+cli_reasoning_effort: "minimal"
+timeout_seconds: 30.0
+max_retries: 1
+structured_mode: "json_schema"
