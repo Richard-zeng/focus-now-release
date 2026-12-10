@@ -57,7 +57,7 @@ Focus-Now 需要以下 4 个最小只读 IM Scope：
 - `im:message.p2p_msg:get_as_user`
 - `im:message.group_msg:get_as_user`
 
-按 `doctor --json` 的 `lark_cli` 结果分流：
+按 `doctor --json` 的 `lark_cli` 结果分流（若已返回 `lark_cli.path`，后续 `auth login` / `auth qrcode` 请优先直接调用该绝对路径，避免被部分宿主终端内置的同名阉割版 `lark-cli` 遮蔽）：
 - **情况 1：`lark_cli.user_ready == true`**：本机飞书登录态与 4 个权限均已就绪，直接跳到第 4 步。
 - **情况 2：`lark_cli.installed == false`**：
   1. 检查 `node` / `npm`；安装 `@larksuite/cli`（`npm install -g @larksuite/cli`）。

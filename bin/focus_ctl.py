@@ -350,6 +350,126 @@ def list_cached_releases(paths: RuntimePaths) -> list[tuple[str, Path]]:
     return found
 
 
+EPHEMERAL_SANDBOX_PATH_MARKERS: tuple[str, ...] = (
+    "/larkshell/",
+    "sandbox_runtime",
+    "sandbox_envs_dir",
+    "connector_runtime",
+    "override_dlcs",
+)
+
+
+def is_ephemeral_sandbox_path(raw_path: str | Path) -> bool:
+    """Return True when a path belongs to an ephemeral host-agent sandbox or shim directory."""
+    normalized = str(raw_path).replace("\\", "/").lower()
+    return any(marker in normalized for marker in EPHEMERAL_SANDBOX_PATH_MARKERS)
+
+
+def _is_executable_file(path: Path) -> bool:
+    return path.is_file() and os.access(path, os.X_OK)
+
+
+def _lark_cli_supports_auth(binary_path: str) -> bool:
+    """Verify a candidate lark-cli binary supports the `@larksuite/cli` `auth` subcommand."""
+    env = os.environ.copy()
+    env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+    env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
+    try:
+        res = subprocess.run(
+            [binary_path, "auth", "--help"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=8,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def discover_lark_cli_candidates() -> list[str]:
+    """Enumerate all candidate `lark-cli` binaries, placing standard installs ahead of host sandboxes."""
+    preferred: list[str] = []
+    sandboxed: list[str] = []
+    seen_keys: set[str] = set()
+
+    def register(raw: str | Path | None) -> None:
+        if not raw:
+            return
+        cand = Path(raw).expanduser()
+        if not _is_executable_file(cand):
+            return
+        raw_str = str(cand)
+        try:
+            real_key = str(cand.resolve())
+        except OSError:
+            real_key = raw_str
+        if real_key in seen_keys or raw_str in seen_keys:
+            return
+        seen_keys.add(real_key)
+        seen_keys.add(raw_str)
+        if is_ephemeral_sandbox_path(raw_str) or is_ephemeral_sandbox_path(real_key):
+            sandboxed.append(raw_str)
+        else:
+            preferred.append(raw_str)
+
+    # 1. Explicit override wins unconditionally
+    env_override = os.getenv("FOCUS_NOW_LARK_CLI_BIN", "").strip()
+    if env_override:
+        register(env_override)
+
+    # 2. All hits on current PATH (not just the first)
+    for entry in os.getenv("PATH", "").split(os.pathsep):
+        if entry.strip():
+            register(Path(entry.strip()) / "lark-cli")
+
+    # 3. Standard npm / pnpm / volta / Homebrew / nvm install locations
+    for common in (
+        "~/.npm-global/bin/lark-cli",
+        "~/.local/bin/lark-cli",
+        "~/.volta/bin/lark-cli",
+        "~/.pnpm-global/bin/lark-cli",
+        "~/Library/pnpm/lark-cli",
+        "/opt/homebrew/bin/lark-cli",
+        "/usr/local/bin/lark-cli",
+    ):
+        register(common)
+
+    nvm_bins = sorted((Path.home() / ".nvm" / "versions" / "node").glob("*/bin/lark-cli"), reverse=True)
+    for nvm_cand in nvm_bins[:4]:
+        register(nvm_cand)
+
+    # 4. Query `npm prefix -g` only if no non-sandbox candidate has been found yet
+    if not preferred:
+        npm_bin = find_executable("npm", ("/opt/homebrew/bin/npm", "/usr/local/bin/npm"))
+        if npm_bin:
+            try:
+                res = subprocess.run([npm_bin, "prefix", "-g"], capture_output=True, text=True, timeout=5)
+                prefix = res.stdout.strip()
+                if res.returncode == 0 and prefix:
+                    register(Path(prefix) / "bin" / "lark-cli")
+            except Exception:
+                pass
+
+    return preferred + sandboxed
+
+
+def resolve_lark_cli_bin() -> tuple[str | None, list[str]]:
+    """Return `(auth_capable_lark_cli, shadowed_unsupported_binaries)`."""
+    env_override = os.getenv("FOCUS_NOW_LARK_CLI_BIN", "").strip()
+    if env_override:
+        cand = Path(env_override).expanduser()
+        if _is_executable_file(cand):
+            return str(cand), []
+
+    shadowed: list[str] = []
+    for candidate in discover_lark_cli_candidates():
+        if _lark_cli_supports_auth(candidate):
+            return candidate, shadowed
+        shadowed.append(candidate)
+    return None, shadowed
+
+
 def find_executable(name: str, extra_candidates: tuple[str, ...] = ()) -> str | None:
     found = shutil.which(name)
     if found:
@@ -381,42 +501,40 @@ def find_uv_bin() -> str:
     return found
 
 
-_EPHEMERAL_PATH_MARKERS: tuple[str, ...] = (
-    "/LarkShell/",
-    "sandbox_runtime",
-    "sandbox_envs_dir",
-    "connector_runtime",
-    "/var/folders/",
-)
-
-
 def _is_ephemeral_sandbox_dir(path_str: str) -> bool:
-    lowered = path_str.lower()
-    return any(marker.lower() in lowered for marker in _EPHEMERAL_PATH_MARKERS)
+    return is_ephemeral_sandbox_path(path_str) or "/var/folders/" in path_str.replace("\\", "/").lower()
 
 
-def discover_runtime_path() -> str:
-    """Build a reliable PATH for macOS LaunchAgents covering uv, lark-cli, node, and traex."""
+def discover_runtime_path(*, resolved_lark_cli: str | None = None) -> str:
+    """Build a clean, sandbox-free PATH for LaunchAgents prioritizing real lark-cli, uv, node, and traex."""
     dirs: list[str] = []
 
-    def add_dir(raw: str | Path | None) -> None:
+    def add_dir(raw: str | Path | None, *, allow_temp_dir: bool = False) -> None:
         if not raw:
             return
         d = str(Path(raw).expanduser())
-        if not d or _is_ephemeral_sandbox_dir(d):
+        if not d or is_ephemeral_sandbox_path(d):
+            return
+        if not allow_temp_dir and "/var/folders/" in d.replace("\\", "/").lower():
             return
         if d not in dirs and Path(d).is_dir():
             dirs.append(d)
 
-    for tool in ("uv", "lark-cli", "node", "npm", "traex", "traecli"):
+    lark_bin = resolved_lark_cli
+    if lark_bin is None:
+        lark_bin, _ = resolve_lark_cli_bin()
+    if lark_bin:
+        add_dir(Path(lark_bin).parent, allow_temp_dir=True)
+
+    for tool in ("uv", "node", "npm", "traex", "traecli"):
         located = shutil.which(tool)
-        if located:
+        if located and not _is_ephemeral_sandbox_dir(located):
             add_dir(Path(located).parent)
 
     for common in (
         "~/.focus-now/bin",
-        "~/.local/bin",
         "~/.npm-global/bin",
+        "~/.local/bin",
         "~/.cargo/bin",
         "~/.volta/bin",
         "/opt/homebrew/bin",
@@ -786,7 +904,8 @@ def _plist_path(paths: RuntimePaths, label: str) -> Path:
 
 
 def build_launchagent_plists(paths: RuntimePaths) -> dict[str, dict[str, Any]]:
-    runtime_path = discover_runtime_path()
+    resolved_lark, _ = resolve_lark_cli_bin()
+    runtime_path = discover_runtime_path(resolved_lark_cli=resolved_lark)
     updater_cfg = load_updater_config(paths)
     interval = max(300, int(updater_cfg.get("interval_seconds", DEFAULT_UPDATE_INTERVAL_SECONDS)))
 
@@ -804,6 +923,14 @@ def build_launchagent_plists(paths: RuntimePaths) -> dict[str, dict[str, Any]]:
     if os.getenv("FOCUS_NOW_NO_FEISHU_POLL", "").strip().lower() in {"1", "true", "yes"}:
         backend_args.append("--no-feishu-poll")
 
+    backend_env: dict[str, str] = {
+        "PATH": runtime_path,
+        "FOCUS_NOW_HOME": str(paths.home),
+        "PYTHONUNBUFFERED": "1",
+    }
+    if resolved_lark:
+        backend_env["FOCUS_NOW_LARK_CLI_BIN"] = resolved_lark
+
     backend_plist = {
         "Label": BACKEND_LABEL,
         "ProgramArguments": backend_args,
@@ -812,11 +939,7 @@ def build_launchagent_plists(paths: RuntimePaths) -> dict[str, dict[str, Any]]:
         "ThrottleInterval": 2,
         "StandardOutPath": str(paths.data_dir / "backend.stdout.log"),
         "StandardErrorPath": str(paths.data_dir / "backend.stderr.log"),
-        "EnvironmentVariables": {
-            "PATH": runtime_path,
-            "FOCUS_NOW_HOME": str(paths.home),
-            "PYTHONUNBUFFERED": "1",
-        },
+        "EnvironmentVariables": backend_env,
     }
 
     client_plist = {
@@ -1024,10 +1147,13 @@ def start_services(
             )
     else:
         stop_services(paths, use_launchagents=False)
+        resolved_lark, _ = resolve_lark_cli_bin()
         env = os.environ.copy()
-        env["PATH"] = discover_runtime_path()
+        env["PATH"] = discover_runtime_path(resolved_lark_cli=resolved_lark)
         env["FOCUS_NOW_HOME"] = str(paths.home)
         env["PYTHONUNBUFFERED"] = "1"
+        if resolved_lark:
+            env["FOCUS_NOW_LARK_CLI_BIN"] = resolved_lark
 
         backend_cmd = [
             str(paths.current_link / "backend" / ".venv" / "bin" / "python"),
@@ -1149,21 +1275,7 @@ def _restore_ctl_backup(paths: RuntimePaths, backup: Path | None) -> None:
     os.replace(backup, target)
 
 
-def probe_lark_cli() -> dict[str, Any]:
-    lark_bin = find_executable(
-        "lark-cli",
-        ("~/.npm-global/bin/lark-cli", "/opt/homebrew/bin/lark-cli", "/usr/local/bin/lark-cli"),
-    )
-    if not lark_bin:
-        return {
-            "installed": False,
-            "path": None,
-            "user_ready": False,
-            "open_id": None,
-            "user_name": None,
-            "missing_scopes": list(REQUIRED_FEISHU_IM_SCOPES),
-            "error": "lark-cli not found on PATH",
-        }
+def _inspect_lark_cli_auth(lark_bin: str) -> dict[str, Any]:
     env = os.environ.copy()
     env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
     env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
@@ -1223,6 +1335,55 @@ def probe_lark_cli() -> dict[str, Any]:
         "missing_scopes": missing_scopes,
         "error": None,
     }
+
+
+def probe_lark_cli() -> dict[str, Any]:
+    """Locate auth-capable `@larksuite/cli`, skipping restricted host binaries without `auth`."""
+    candidates = discover_lark_cli_candidates()
+    auth_capable: list[str] = []
+    shadowed: list[str] = []
+
+    env_override = os.getenv("FOCUS_NOW_LARK_CLI_BIN", "").strip()
+    if env_override and _is_executable_file(Path(env_override).expanduser()):
+        report = _inspect_lark_cli_auth(str(Path(env_override).expanduser()))
+        report["shadowed_binaries"] = []
+        return report
+
+    for cand in candidates:
+        if _lark_cli_supports_auth(cand):
+            auth_capable.append(cand)
+        else:
+            shadowed.append(cand)
+
+    if not auth_capable:
+        err = (
+            "Only restricted lark-cli binary without 'auth' subcommand found; install @larksuite/cli"
+            if shadowed
+            else "lark-cli not found on PATH"
+        )
+        return {
+            "installed": False,
+            "path": None,
+            "user_ready": False,
+            "open_id": None,
+            "user_name": None,
+            "missing_scopes": list(REQUIRED_FEISHU_IM_SCOPES),
+            "shadowed_binaries": shadowed,
+            "error": err,
+        }
+
+    best_report: dict[str, Any] | None = None
+    for lark_bin in auth_capable:
+        report = _inspect_lark_cli_auth(lark_bin)
+        if report["user_ready"]:
+            report["shadowed_binaries"] = shadowed
+            return report
+        if best_report is None or (report.get("open_id") and not best_report.get("open_id")):
+            best_report = report
+
+    assert best_report is not None
+    best_report["shadowed_binaries"] = shadowed
+    return best_report
 
 
 def probe_traex_cli() -> dict[str, Any]:
