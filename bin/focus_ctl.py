@@ -877,31 +877,54 @@ def _launchagents_installed(paths: RuntimePaths) -> bool:
     return _plist_path(paths, BACKEND_LABEL).exists()
 
 
-def _launchctl_bootout(label: str) -> None:
+def _launchctl_is_loaded(label: str) -> bool:
+    res = subprocess.run(
+        ["launchctl", "print", f"{_launchctl_domain()}/{label}"],
+        capture_output=True,
+        text=True,
+    )
+    return res.returncode == 0
+
+
+def _launchctl_bootout(label: str, *, wait_timeout: float = 4.0) -> None:
     subprocess.run(
         ["launchctl", "bootout", f"{_launchctl_domain()}/{label}"],
         capture_output=True,
         text=True,
     )
+    deadline = time.monotonic() + wait_timeout
+    while time.monotonic() < deadline:
+        if not _launchctl_is_loaded(label):
+            return
+        time.sleep(0.1)
 
 
-def _launchctl_bootstrap_and_kickstart(plist_file: Path, label: str, *, kickstart: bool = True) -> None:
+def _launchctl_bootstrap_and_kickstart(
+    plist_file: Path,
+    label: str,
+    *,
+    kickstart: bool = True,
+    reload_plist: bool = False,
+) -> None:
     domain = _launchctl_domain()
-    loaded = subprocess.run(
-        ["launchctl", "print", f"{domain}/{label}"],
-        capture_output=True,
-        text=True,
-    )
-    if loaded.returncode != 0:
-        res = subprocess.run(
-            ["launchctl", "bootstrap", domain, str(plist_file)],
-            capture_output=True,
-            text=True,
-        )
-        if res.returncode != 0:
-            raise FocusCtlError(
-                f"launchctl bootstrap failed for {label}: {res.stderr.strip() or res.stdout.strip()}"
+    if reload_plist and _launchctl_is_loaded(label):
+        _launchctl_bootout(label)
+
+    was_loaded = _launchctl_is_loaded(label)
+    if not was_loaded:
+        last_err = ""
+        for attempt in range(3):
+            res = subprocess.run(
+                ["launchctl", "bootstrap", domain, str(plist_file)],
+                capture_output=True,
+                text=True,
             )
+            if res.returncode == 0:
+                return
+            last_err = res.stderr.strip() or res.stdout.strip() or f"exit={res.returncode}"
+            time.sleep(0.3 * (attempt + 1))
+        raise FocusCtlError(f"launchctl bootstrap failed for {label}: {last_err}")
+
     if kickstart:
         res = subprocess.run(
             ["launchctl", "kickstart", "-k", f"{domain}/{label}"],
@@ -909,9 +932,8 @@ def _launchctl_bootstrap_and_kickstart(plist_file: Path, label: str, *, kickstar
             text=True,
         )
         if res.returncode != 0:
-            raise FocusCtlError(
-                f"launchctl kickstart failed for {label}: {res.stderr.strip() or res.stdout.strip()}"
-            )
+            err = res.stderr.strip() or res.stdout.strip() or f"exit={res.returncode}"
+            raise FocusCtlError(f"launchctl kickstart failed for {label}: {err}")
 
 
 def _read_direct_pids(paths: RuntimePaths) -> dict[str, int]:
@@ -978,10 +1000,25 @@ def start_services(
 
     if launchd_mode:
         write_launchagent_plists(paths)
-        _launchctl_bootstrap_and_kickstart(_plist_path(paths, BACKEND_LABEL), BACKEND_LABEL, kickstart=True)
-        _launchctl_bootstrap_and_kickstart(_plist_path(paths, UPDATER_LABEL), UPDATER_LABEL, kickstart=False)
+        _launchctl_bootstrap_and_kickstart(
+            _plist_path(paths, BACKEND_LABEL),
+            BACKEND_LABEL,
+            kickstart=True,
+            reload_plist=True,
+        )
+        _launchctl_bootstrap_and_kickstart(
+            _plist_path(paths, UPDATER_LABEL),
+            UPDATER_LABEL,
+            kickstart=False,
+            reload_plist=True,
+        )
         if should_start_client:
-            _launchctl_bootstrap_and_kickstart(_plist_path(paths, CLIENT_LABEL), CLIENT_LABEL, kickstart=True)
+            _launchctl_bootstrap_and_kickstart(
+                _plist_path(paths, CLIENT_LABEL),
+                CLIENT_LABEL,
+                kickstart=True,
+                reload_plist=True,
+            )
     else:
         stop_services(paths, use_launchagents=False)
         env = os.environ.copy()
