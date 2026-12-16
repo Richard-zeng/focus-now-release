@@ -701,15 +701,24 @@ def stage_release(
     """Download, verify, and prepare a complete isolated release directory without switching `current`."""
     version = normalize_version(str(manifest["version"]))
     release_dir = paths.releases_dir / f"v{version}"
+    assets = manifest["assets"]
+    ctl_info = assets.get("focus_ctl") if isinstance(assets.get("focus_ctl"), dict) else None
     if release_dir.exists() and (release_dir / "VERSION").exists() and not force:
+        # The last auto-update may have staged everything but deferred the switch.
+        # Only install cached updater code if the current manifest authenticates its contents.
+        if ctl_info and ctl_info.get("sha256"):
+            cached = release_dir / "focus_ctl.py"
+            if not cached.is_file() or hashlib.sha256(cached.read_bytes()).hexdigest() != str(
+                ctl_info["sha256"]
+            ).strip().lower():
+                raise ChecksumMismatchError("Cached focus_ctl.py is missing or differs from the release manifest")
+            return release_dir, cached
         return release_dir, None
 
-    assets = manifest["assets"]
     wheel_info = assets.get("backend_wheel")
     if not isinstance(wheel_info, dict) or not wheel_info.get("url"):
         raise FocusCtlError("Manifest missing assets.backend_wheel")
     app_info = select_macos_app_asset(manifest)
-    ctl_info = assets.get("focus_ctl") if isinstance(assets.get("focus_ctl"), dict) else None
 
     uv_bin = find_uv_bin()
     staging_dir = paths.releases_dir / f".staging-v{version}-{os.getpid()}"
@@ -882,7 +891,8 @@ def wait_for_health(
     while time.monotonic() < deadline:
         snap = http_get_json(url, timeout=1.5)
         if snap is not None:
-            last_snapshot = snap
+            # Timeouts are persisted in updater logs. Never copy the full health payload.
+            last_snapshot = {"ok": snap.get("ok") is True, version_key: snap.get(version_key)}
             if snap.get("ok") is True:
                 if norm_expected is None:
                     return snap
@@ -1235,19 +1245,16 @@ def stop_services(paths: RuntimePaths, *, use_launchagents: bool | None = None) 
         paths.pids_file.unlink(missing_ok=True)
 
 
-def prune_old_releases(paths: RuntimePaths, *, keep: int = DEFAULT_KEEP_RELEASES) -> list[str]:
+def prune_old_releases(
+    paths: RuntimePaths, *, keep: int = DEFAULT_KEEP_RELEASES, previous: Path | None = None,
+) -> list[str]:
     keep = max(2, keep)
-    current_resolved = paths.current_link.resolve() if paths.current_link.exists() else None
     releases = list_cached_releases(paths)
+    # Version order alone can prefer a deferred download to the last working release.
+    protected = {path.resolve() for path in (paths.current_link, previous) if path and path.exists()}
+    releases.sort(key=lambda item: item[1].resolve() not in protected)
     removed: list[str] = []
-    kept_count = 0
-    for version, rel_path in releases:
-        if current_resolved is not None and rel_path.resolve() == current_resolved:
-            kept_count += 1
-            continue
-        if kept_count < keep:
-            kept_count += 1
-            continue
+    for version, rel_path in releases[keep:]:
         shutil.rmtree(rel_path, ignore_errors=True)
         removed.append(version)
     return removed
@@ -1273,6 +1280,29 @@ def _restore_ctl_backup(paths: RuntimePaths, backup: Path | None) -> None:
         return
     target = paths.bin_dir / "focus_ctl.py"
     os.replace(backup, target)
+
+
+def _restore_previous_release(
+    paths: RuntimePaths,
+    previous: Path | None,
+    version: str | None,
+    *,
+    use_launchagents: bool | None,
+    start_client: bool,
+    ctl_backup: Path | None = None,
+) -> str | None:
+    """Restore the original link and updater. Return an error if services did not recover."""
+    if previous is None or not previous.exists():
+        return "no previous release available"
+    try:
+        atomic_symlink(previous, paths.current_link)
+        _restore_ctl_backup(paths, ctl_backup)
+        start_services(
+            paths, use_launchagents=use_launchagents, start_client=start_client, verify_version=version
+        )
+    except Exception as exc:
+        return str(exc) or type(exc).__name__
+    return None
 
 
 def _inspect_lark_cli_auth(lark_bin: str) -> dict[str, Any]:
@@ -1756,48 +1786,37 @@ def cmd_update(args: argparse.Namespace) -> int:
             )
         except Exception as exc:
             append_updater_log(paths, f"update FAILED for v{target_ver}: {exc}; rolling back...")
-            rollback_ok = False
-            if prev_target is not None and prev_target.exists():
-                atomic_symlink(prev_target, paths.current_link)
-                _restore_ctl_backup(paths, ctl_backup)
-                try:
-                    start_services(
-                        paths,
-                        use_launchagents=use_launchd,
-                        start_client=should_restart_client,
-                        verify_version=current_ver,
-                    )
-                    rollback_ok = True
-                except Exception as rb_exc:
-                    append_updater_log(paths, f"rollback restart error: {rb_exc}")
+            rollback_error = _restore_previous_release(
+                paths, prev_target, current_ver, use_launchagents=use_launchd,
+                start_client=should_restart_client, ctl_backup=ctl_backup,
+            )
 
             # Quarantine broken release directory so it is not reused accidentally
             failed_dir = paths.releases_dir / f".failed-v{target_ver}-{int(time.time())}"
-            if release_dir.exists() and (prev_target is None or release_dir.resolve() != prev_target.resolve()):
+            if release_dir.exists() and release_dir.resolve() != paths.current_link.resolve():
                 try:
                     os.replace(release_dir, failed_dir)
                 except OSError:
                     shutil.rmtree(release_dir, ignore_errors=True)
 
+            outcome = f"rollback failed: {rollback_error}" if rollback_error else f"rolled back to v{current_ver}"
+            detail = f"Update to v{target_ver} failed health check: {exc}. {outcome}"
             write_updater_state(
                 paths,
                 {
-                    "current_version": current_ver,
+                    "current_version": get_installed_version(paths),
                     "last_checked_at": utc_now_iso(),
-                    "last_status": "rolled_back" if rollback_ok else "rollback_failed",
+                    "last_status": "rollback_failed" if rollback_error else "rolled_back",
                     "failed_version": target_ver,
-                    "last_error": str(exc),
+                    "last_error": detail,
                 },
             )
-            append_updater_log(
-                paths,
-                f"rollback {'succeeded' if rollback_ok else 'failed'}: restored v{current_ver}",
-            )
-            raise FocusCtlError(
-                f"Update to v{target_ver} failed health check and was rolled back to v{current_ver}: {exc}"
-            ) from exc
+            append_updater_log(paths, outcome)
+            raise FocusCtlError(detail) from exc
 
-        removed = prune_old_releases(paths, keep=int(updater_cfg.get("keep_releases", DEFAULT_KEEP_RELEASES)))
+        removed = prune_old_releases(
+            paths, keep=int(updater_cfg.get("keep_releases", DEFAULT_KEEP_RELEASES)), previous=prev_target,
+        )
         write_updater_state(
             paths,
             {
@@ -1828,9 +1847,22 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 def cmd_rollback(args: argparse.Namespace) -> int:
     paths = resolve_paths(args.dist_repo)
+    with acquire_updater_lock(paths) as locked:
+        if not locked:
+            raise FocusCtlError("Cannot roll back while another update holds updater.lock")
+        return _rollback_locked(args, paths)
+
+
+def _rollback_locked(args: argparse.Namespace, paths: RuntimePaths) -> int:
     current_ver = get_installed_version(paths)
     cached = list_cached_releases(paths)
     candidates = [(ver, path) for ver, path in cached if ver != current_ver]
+    if current_ver and not args.version:
+        # A deferred upgrade is cached but has never passed the startup checks.
+        candidates = [(ver, path) for ver, path in candidates if is_newer_version(current_ver, ver)]
+        state = read_updater_state(paths)
+        if state.get("current_version") == current_ver:
+            candidates.sort(key=lambda item: item[0] != state.get("previous_version"))
     if not candidates:
         raise FocusCtlError("No previous cached release available to roll back to.")
 
@@ -1842,14 +1874,31 @@ def cmd_rollback(args: argparse.Namespace) -> int:
             raise FocusCtlError(f"Requested rollback version v{want} is not in {paths.releases_dir}")
         target_ver, target_path = matched[0]
 
+    previous = paths.current_link.resolve() if paths.current_link.exists() else None
     atomic_symlink(target_path, paths.current_link)
     use_launchd = False if args.no_launchagents else None
-    start_services(paths, use_launchagents=use_launchd, start_client=not args.no_client, verify_version=target_ver)
+    try:
+        start_services(paths, use_launchagents=use_launchd, start_client=not args.no_client, verify_version=target_ver)
+    except Exception as exc:
+        recovery_error = _restore_previous_release(
+            paths, previous, current_ver, use_launchagents=use_launchd, start_client=not args.no_client,
+        )
+        outcome = f"restore failed: {recovery_error}" if recovery_error else f"restored v{current_ver}"
+        detail = f"Manual rollback to v{target_ver} failed: {exc}. {outcome}"
+        write_updater_state(paths, {
+            "current_version": get_installed_version(paths),
+            "last_status": "manual_rollback_failed",
+            "failed_version": target_ver,
+            "last_error": detail,
+        })
+        append_updater_log(paths, detail)
+        raise FocusCtlError(detail) from exc
     write_updater_state(
         paths,
         {
             "current_version": target_ver,
             "last_status": "manual_rollback",
+            "last_error": None,
             "last_updated_at": utc_now_iso(),
         },
     )
@@ -2059,13 +2108,23 @@ def cmd_auto_update(args: argparse.Namespace) -> int:
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
     paths = resolve_paths()
-    stop_services(paths)
+    # launchd labels are shared by all installations within the GUI session.
+    # A direct-mode sandbox must never boot out the user's installed services.
+    stop_services(paths, use_launchagents=False)
     if platform.system() == "Darwin":
         for label in (CLIENT_LABEL, BACKEND_LABEL, UPDATER_LABEL):
-            _launchctl_bootout(label)
             plist_file = _plist_path(paths, label)
-            if plist_file.exists():
-                plist_file.unlink(missing_ok=True)
+            if not plist_file.is_file():
+                continue
+            try:
+                plist = plistlib.loads(plist_file.read_bytes())
+            except (OSError, plistlib.InvalidFileException, ValueError):
+                continue
+            owner = plist.get("EnvironmentVariables", {}).get("FOCUS_NOW_HOME")
+            if plist.get("Label") != label or not owner or Path(owner).resolve() != paths.home:
+                continue
+            _launchctl_bootout(label)
+            plist_file.unlink(missing_ok=True)
 
     for target in (paths.current_link, paths.releases_dir, paths.runtime_dir, paths.bin_dir):
         if target.is_symlink() or target.is_file():
