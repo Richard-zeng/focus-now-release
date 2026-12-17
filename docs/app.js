@@ -7,11 +7,11 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
 const fallbackMeta = {
-  version: "0.1.10",
+  version: "0.1.12",
   published_at: "2026-12-16T07:42:32Z",
   dist_repo: "Richard-zeng/focus-now-release",
   pages_url: "https://richard-zeng.github.io/focus-now-release/",
-  release_url: "https://github.com/Richard-zeng/focus-now-release/releases/tag/v0.1.10",
+  release_url: "https://github.com/Richard-zeng/focus-now-release/releases/tag/v0.1.12",
   assets: {},
 };
 
