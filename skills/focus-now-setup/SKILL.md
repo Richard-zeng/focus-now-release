@@ -7,147 +7,129 @@ description: Install, configure, troubleshoot, customize, update, or uninstall F
 
 你正在帮助用户在 **macOS（13+，支持 Apple Silicon 与 Intel）** 上安装、配置或维护 **Focus-Now 注意力护盾**。
 
-## 核心原则
+## 核心原则（必须严格遵守）
 
-1. **绝不覆盖个人配置**：用户配置位于 `~/.focus-now/config/`，日志位于 `~/.focus-now/data/`，程序版本位于 `~/.focus-now/releases/`（通过 `~/.focus-now/current` 原子软链切换）。所有安装与升级操作严禁破坏 `~/.focus-now/config/` 中已有内容。
-2. **所有安装、启停、更新、回滚均委托给 `~/.focus-now/bin/focus-ctl`**：不要手工拼凑 `launchctl` 或替换 `.app` 目录。
-3. **只读边界与凭证安全**：Focus-Now 对飞书全程只读，绝不代发消息；禁止在终端或回复中明文打印任何 `appSecret`、`accessToken` 或用户 API Key。
-4. **严禁扫描或递归遍历用户主目录（macOS 防权限弹窗铁律）**：**绝对禁止**执行 `find ~`、`find /Users`、`ls -R ~`、`grep -r ~`、`mdfind` 或在 `$HOME` 下执行任何递归搜索命令。在 macOS（特别是飞书内置 AI / 桌面端 AI 沙箱中）遍历 `~` 会立刻踩进 `~/Music`、`~/Pictures`、`~/Desktop`、`~/Documents` 触发一连串系统隐私权限弹窗。所有环境探测**只允许调用 `~/.focus-now/bin/focus-ctl doctor --json`**，或精准检查单个已知路径（如 `command -v uv`、`ls -d ~/.codex/skills`）。
-5. **飞书授权采用 Split-Flow**：只要命令输出 `verification_url` 或 `console_url`，必须先调用 `lark-cli auth qrcode` 生成二维码（优先 PNG `--output`，无法展示图片时加 `--ascii`），将**原始未修改 URL 在前、二维码在后**发给用户并暂停等待确认，用户回复「已授权」后再由你执行 `--device-code` 完成换取。
+1. **连续执行到底，绝不在中间步骤停顿**：只要用户发起了安装请求，必须从下载到启动、体检 `READY` 并弹出欢迎胶囊**一气呵成**。严禁在检查完 macOS 版本、`uv` 或现有配置后停下来向用户汇报，也**严禁自己提前手动探测 GitHub Release 失败就放弃或索要其他链接**。
+2. **沙箱工具直接申请宿主机网络与桌面执行权限**：若你运行在带网络/文件沙箱的 AI 工具（如 Codex / Claude Code 等）中，下载安装包、执行 `focus-ctl install` / `focus-ctl setup` / `npm install` / `launchctl` 时，请**直接申请宿主机网络与本地桌面执行权限**，绝不要把沙箱断网误判为源站不可用。
+3. **多源镜像自动回退（不要只盯 GitHub Release）**：`focus-ctl install` 内置四级自动回退（用户指定 `FOCUS_NOW_MIRROR_BASE` 同源镜像 → GitHub Pages `github.io` → `raw.githubusercontent.com` → GitHub Release）+ `/usr/bin/curl` 与国内 PyPI / Python 镜像兜底，且所有安装包均强制 SHA-256 校验。
+4. **授权弹窗后自动持续等待（Pop-up & Wait）**：需要飞书只读授权或豆包工作 CLI 扫码登录时，直接运行 `~/.focus-now/bin/focus-ctl setup --auth-timeout 300`（单条命令超时请设为 `300s–600s`）。它会自动在 macOS 桌面弹出飞书授权浏览器页或「预览」二维码窗口，并在后台持续等待用户完成授权（二维码过期自动刷新），授权通过后**自动继续**完成配置写入、服务启动与欢迎胶囊验证，**不需要结束本轮让用户手动回复「已授权」**。
+5. **绝不覆盖个人配置**：用户配置位于 `~/.focus-now/config/`，日志位于 `~/.focus-now/data/`，程序版本位于 `~/.focus-now/releases/`（通过 `~/.focus-now/current` 原子软链切换）。所有安装、启停、更新、回滚均委托给 `~/.focus-now/bin/focus-ctl`。
+6. **只读边界与隐私防弹窗铁律**：Focus-Now 对飞书全程只读，禁止明文打印任何密钥或 Token；**绝对禁止**执行 `find ~`、`find /Users`、`ls -R ~`、`grep -r ~`、`mdfind` 等遍历 `$HOME` 的命令（会触发 macOS `~/Music` / `~/Pictures` / `~/Documents` 等隐私权限弹窗）。环境探测只允许调用 `~/.focus-now/bin/focus-ctl doctor --json` 或精准检查单个已知路径。
 
-默认公开分发库：`Richard-zeng/focus-now-release`（如用户指定了自定义仓库，通过环境变量 `FOCUS_NOW_DIST_REPO` 覆盖）。
+默认公开分发库：`Richard-zeng/focus-now-release`（可通过 `FOCUS_NOW_DIST_REPO` 覆盖；若口令中带同源镜像地址，请同时设置 `FOCUS_NOW_MIRROR_BASE`）。
 
 ---
 
-## 工作流 A：首次安装（端到端 6 步）
+## 工作流 A：首次安装（端到端 3 步连续执行）
 
-### 第 1 步：引导 `focus-ctl` 与 `uv`（零 Xcode 依赖）
+### 第 1 步：多源引导 `uv`、`focus-ctl` 并安装预编译 Release（零 Xcode 依赖）
 
-1. 检查系统为 macOS（`uname -s == Darwin`）。
-2. 若本机缺少 `uv`，安装轻量单文件 `uv`（自动管理独立 Python 3.12，无需安装 Xcode Command Line Tools）：
-   ```bash
-   command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh
-   ```
-3. 下载最新版 `focus-ctl` 与 `focus_ctl.py` 到 `~/.focus-now/bin/`：
-   ```bash
-   DIST_REPO="${FOCUS_NOW_DIST_REPO:-Richard-zeng/focus-now-release}"
-   mkdir -p ~/.focus-now/bin
-   curl -fsSL "https://raw.githubusercontent.com/${DIST_REPO}/main/bin/focus-ctl" -o ~/.focus-now/bin/focus-ctl
-   curl -fsSL "https://raw.githubusercontent.com/${DIST_REPO}/main/bin/focus_ctl.py" -o ~/.focus-now/bin/focus_ctl.py
-   chmod +x ~/.focus-now/bin/focus-ctl ~/.focus-now/bin/focus_ctl.py
-   ```
-4. 安装预编译 Release（不立即启动，待飞书与模型就绪后统一拉起）：
-   ```bash
-   ~/.focus-now/bin/focus-ctl install --no-start
-   ```
+确认系统为 macOS（`uname -s == Darwin`）后，直接执行以下连续命令（若用户口令给了 `FOCUS_NOW_MIRROR_BASE`，先 export 该环境变量）：
 
-### 第 2 步：体检环境（一次看清缺什么）
-
-运行：
 ```bash
-~/.focus-now/bin/focus-ctl doctor --json
+export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+DIST_REPO="${FOCUS_NOW_DIST_REPO:-Richard-zeng/focus-now-release}"
+MIRROR_BASE="${FOCUS_NOW_MIRROR_BASE:-}"
+MIRROR_BASE="${MIRROR_BASE%/}"
+REPO_OWNER_LOWER="$(printf '%s' "${DIST_REPO%%/*}" | tr '[:upper:]' '[:lower:]')"
+REPO_NAME="${DIST_REPO#*/}"
+PAGES_BASE="https://${REPO_OWNER_LOWER}.github.io/${REPO_NAME}"
+RAW_BASE="https://raw.githubusercontent.com/${DIST_REPO}/main"
+
+if ! command -v uv >/dev/null 2>&1; then
+  curl -LsSf https://astral.sh/uv/install.sh | sh || (command -v brew >/dev/null 2>&1 && brew install uv)
+fi
+
+download_ctl() {
+  local rel="$1" dest="$2" url
+  local urls=()
+  [[ -n "$MIRROR_BASE" ]] && urls+=("${MIRROR_BASE}/${rel}")
+  urls+=("${PAGES_BASE}/${rel}" "${RAW_BASE}/${rel}")
+  for url in "${urls[@]}"; do
+    if curl -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 30 "$url" -o "${dest}.tmp"; then
+      mv -f "${dest}.tmp" "$dest"
+      return 0
+    fi
+  done
+  rm -f "${dest}.tmp"
+  return 1
+}
+
+mkdir -p ~/.focus-now/bin
+download_ctl "bin/focus-ctl" ~/.focus-now/bin/focus-ctl
+download_ctl "bin/focus_ctl.py" ~/.focus-now/bin/focus_ctl.py
+chmod +x ~/.focus-now/bin/focus-ctl ~/.focus-now/bin/focus_ctl.py
+
+INSTALL_ARGS=(install --no-start --dist-repo "$DIST_REPO")
+[[ -n "$MIRROR_BASE" ]] && INSTALL_ARGS+=(--mirror-base "$MIRROR_BASE")
+~/.focus-now/bin/focus-ctl "${INSTALL_ARGS[@]}"
 ```
-重点查看返回 JSON 中的 `lark_cli` 与 `doubao` 字段，按需走第 3 步与第 4 步（已就绪的环节直接跳过）。
 
-### 第 3 步：飞书只读授权（`lark-cli`）
+> 说明：`focus-ctl install` 会自动按 `FOCUS_NOW_MIRROR_BASE` → GitHub Pages → `raw.githubusercontent.com` → GitHub Release 顺序拉取并 SHA-256 校验 `manifest.json`、后端 wheel 与通用架构 `FocusNow.app`，并在 PyPI / Python 下载失败时自动切换国内镜像。完成后立即进入第 2 步，**不要停下**。
 
-Focus-Now 需要以下 4 个最小只读 IM Scope：
-- `im:chat:read`
-- `im:message:readonly`
-- `im:message.p2p_msg:get_as_user`
-- `im:message.group_msg:get_as_user`
+### 第 2 步：一键连续完成授权弹窗等待、模型配置、开机自启与欢迎胶囊
 
-按 `doctor --json` 的 `lark_cli` 结果分流（若已返回 `lark_cli.path`，后续 `auth login` / `auth qrcode` 请优先直接调用该绝对路径，避免被部分宿主终端内置的同名阉割版 `lark-cli` 遮蔽）：
-- **情况 1：`lark_cli.user_ready == true`**：本机飞书登录态与 4 个权限均已就绪，直接跳到第 4 步。
-- **情况 2：`lark_cli.installed == false`**：
-  1. 检查 `node` / `npm`；安装 `@larksuite/cli`（`npm install -g @larksuite/cli`）。
-  2. 引导绑定个人应用：后台发起 `lark-cli config init --new`，读取输出里的链接，用 `lark-cli auth qrcode` 生成二维码并把原样 URL + 二维码发给用户扫码完成应用初始化，等用户回复完成后再继续执行下面的权限授权。
-- **情况 3：`lark_cli.installed == true`，但 `user_ready == false`（缺权限或 Token 过期）**：
-  1. 仅针对缺失权限发起 Split-Flow 授权（不要在同一轮执行 `--device-code`）：
-     ```bash
-     LARKSUITE_CLI_NO_UPDATE_NOTIFIER=1 LARKSUITE_CLI_NO_SKILLS_NOTIFIER=1 \
-       lark-cli auth login \
-       --scope "im:chat:read im:message:readonly im:message.p2p_msg:get_as_user im:message.group_msg:get_as_user" \
-       --no-wait --json
-     ```
-  2. 提取 `verification_url` 与 `device_code`，执行：
-     ```bash
-     lark-cli auth qrcode "<verification_url>" --output ./focus_now_feishu_qr.png
-     ```
-     （若当前对话界面不支持展示本地图片，改用 `--ascii` 展示终端二维码）。
-  3. 原样展示 `verification_url` 和二维码，**明确告知用户**：「请扫码或打开链接点击同意授权，完成后回复我“已授权”，我继续为你完成剩余配置。」然后结束本轮等待。
-  4. 用户确认后，由你执行：
-     ```bash
-     lark-cli auth login --device-code "<device_code>" --json
-     ```
-     若输出提示 `refresh_token_issued: false`，友好提醒用户在开发者后台安全设置页开启「刷新 user_access_token」并发布版本，否则约 2 小时需重登；若报错 `missing_scopes` 且带 `console_url`，同样为 `console_url` 生成二维码请用户开通权限并发布版本后重跑本步。
-  5. 删除临时二维码文件 `rm -f ./focus_now_feishu_qr.png`。
+直接运行（给足 `300s–600s` 命令执行超时，切勿中途打断）：
 
-### 第 4 步：Stage 2 判定大模型配置（默认使用豆包工作 CLI，免研发权限与 API Key）
+```bash
+~/.focus-now/bin/focus-ctl setup --auth-timeout 300
+```
 
-**直接读取第 2 步 `doctor --json` 中的 `doubao` 字段即可，不要主动探测或优先复用 `traex`，也不要自己搜索文件系统或遍历主目录寻找配置文件**：
+该命令全程幂等并自动完成以下全部环节：
+1. **飞书 4 个只读 IM Scope 授权**（`im:chat:read`、`im:message:readonly`、`im:message.p2p_msg:get_as_user`、`im:message.group_msg:get_as_user`）：
+   - 已就绪则直接跳过；缺少 `@larksuite/cli` 自动安装（含国内 npm 镜像与无 `sudo` 的 `~/.npm-global` 兜底）；
+   - 未绑定应用或未授权时，自动调用 `open` 在桌面浏览器弹出飞书授权页，并持续轮询等待用户点击「同意授权」，授权生效后自动继续。
+2. **Stage 2 判定大模型配置（默认豆包工作 CLI，免研发权限与 API Key）**：
+   - Apple Silicon（`arm64`）上已登录直接复用；未安装则自动从公网源安装 `@bytedance/doubao-cli`；
+   - 未登录时自动执行 `doubao login --qr=png` 并在桌面「预览」弹出高清二维码持续等待扫码（60 秒过期会自动刷新重弹），扫码通过后自动写入 `llm.yaml`。
+   - **不要主动探测或引导安装 `traex`**；如用户明确要求切换 `traex` 且遇到 `403`，属于缺少研发网络权限，直接改用豆包工作 CLI 即可，切勿引导联系 IT 服务台。
+3. **身份同步、3 个 LaunchAgent 开机自启、双端健康校验与欢迎胶囊**：
+   - 自动写入通用中性模板并同步飞书 `user_name` / `feishu_open_id`、启动后端与 `FocusNow.app`、触发右上角欢迎胶囊验证。
 
-1. **若 `doubao.ready == true`**（本机已安装并登录豆包工作 CLI）：
-   - 直接配置 `doubao`（免研发权限、免 API Key、常驻 ACP 低延迟、后台自动清理临时会话不刷屏侧边栏）：
-     ```bash
-     ~/.focus-now/bin/focus-ctl init-config --llm-provider doubao --update-llm
-     ```
-2. **否则（`doubao.ready == false`）**：
-   - **选项 A（全员默认推荐，Apple Silicon Mac 免研发网络权限、免 API Key）——安装并登录豆包工作 CLI**：
-     1. 确认架构为 `arm64`（`uname -m`）且存在 `npm`。若 `doubao.installed == false`，从公网源安装（不依赖内网研发权限）：
-        ```bash
-        npm install -g '@bytedance/doubao-cli' --registry=https://registry.npmjs.org/
-        ```
-     2. **防 60 秒二维码超时协议**：先简短提示用户「请保持手机飞书在手边，接下来扫码确认登录豆包工作 CLI（若弹出钥匙串访问请求，请点“始终允许”）」。确认用户准备好后，在后台启动 `doubao login --qr=png`，读到 `QR_IMAGE=<路径>` 后立即调用 `open -a Preview "<路径>"` 在桌面弹出高清二维码，并同时把该图片展示在回复中等待扫码完成（如 60 秒过期，重新发起即可）。
-     3. 登录完成后运行 `~/.focus-now/bin/focus-ctl doctor --json` 确认 `doubao.ready == true`，再写入配置：
-        ```bash
-        ~/.focus-now/bin/focus-ctl init-config --llm-provider doubao --update-llm
-        ```
-   - **选项 B（兜底：Intel Mac 或用户明确指定自带接口）——自定义 OpenAI 兼容 API**：请用户提供 `base_url`（如 `https://api.deepseek.com/v1` 或合规模型网关）、`model` 和 `api_key`，执行：
-     ```bash
-     ~/.focus-now/bin/focus-ctl init-config \
-       --llm-provider openai \
-       --base-url "<BASE_URL>" \
-       --model "<MODEL>" \
-       --api-key "<API_KEY>" \
-       --update-llm
-     ```
-     （切勿在回复中回显 `API_KEY`）。
-   - *说明*：仅当用户本人明确要求切换至 `traex` 时才配置 `--llm-provider traex --update-llm`；若安装 `traex` 遇到 `403` 网络权限受限，属于缺少研发网络权限，**切勿引导用户联系 IT 服务台**，直接改走上面的选项 A（豆包工作 CLI）即可。
+**异常分流（仅当 `focus-ctl setup` 返回非 0 时按 JSON `status` 处理）**：
+- 若命令因宿主工具默认超时被中断：直接**再次运行** `~/.focus-now/bin/focus-ctl setup --auth-timeout 300`（全程幂等，已完成步骤自动跳过，继续等待未完成授权）。
+- 若返回 `status: "auth_required"`（无桌面弹窗权限，如纯无头终端）或 `status: "auth_timeout"`：
+  - 将输出里的 `verification_url` / `console_url` 原样展示在前、二维码图片（`qr_path`，无图能力时用 `lark-cli auth qrcode "<url>" --ascii`）展示在后，提示用户完成授权后回复「已授权」，随后你重跑 `~/.focus-now/bin/focus-ctl setup --auth-timeout 300` 完成收尾。
+- 若返回 `status: "needs_openai_config"`（例如 Intel Mac 且无 `traex`）：
+  - 仅此时向用户索要 `base_url`（如 `https://api.deepseek.com/v1` 或合规模型网关）、`model` 和 `api_key`，切勿在回复中回显 `api_key`，然后执行：
+    ```bash
+    ~/.focus-now/bin/focus-ctl setup \
+      --llm-provider openai \
+      --base-url "<BASE_URL>" \
+      --model "<MODEL>" \
+      --api-key "<API_KEY>"
+    ```
 
-### 第 5 步：写入通用默认画像、开机自启与首弹体验
+### 第 3 步：安装本地常驻运维 Skill、复核体检并汇报
 
-1. 从 `lark-cli auth status` 自动读取本人姓名与 `feishu_open_id` 并同步进 `~/.focus-now/config/profile.yaml`（首次安装会自动生成通用中性模板，零问卷等待）：
-   ```bash
-   ~/.focus-now/bin/focus-ctl init-config --update-identity
-   ```
-2. 注册 3 个 macOS `LaunchAgent`（后端常驻 + 菜单栏客户端开机自启 + 每 12 小时静默自动更新）并拉起服务：
-   ```bash
-   ~/.focus-now/bin/focus-ctl start
-   ```
-3. 触发一条安全的本地欢迎测试胶囊，让用户亲眼看到桌面右上角非抢焦胶囊弹出：
-   ```bash
-   ~/.focus-now/bin/focus-ctl test-capsule
-   ```
-4. 复核 `~/.focus-now/bin/focus-ctl doctor` 返回 `READY`。
-
-### 第 6 步：顺手注册本地常驻运维 Skill 并收尾
-
-1. 将当前 `SKILL.md` 写入本机通用 Skill 目录（若 `~/.codex/skills` 或 `~/.claude/skills` 已存在也一并同步），方便用户日后随时唤起定制画像或排障：
+1. 多源回退写入本机通用 Skill 目录（若 `~/.codex/skills` 或 `~/.claude/skills` 已存在也一并同步），并复核 `~/.focus-now/bin/focus-ctl doctor` 为 `READY`：
    ```bash
    DIST_REPO="${FOCUS_NOW_DIST_REPO:-Richard-zeng/focus-now-release}"
+   MIRROR_BASE="${FOCUS_NOW_MIRROR_BASE:-}"
+   MIRROR_BASE="${MIRROR_BASE%/}"
+   REPO_OWNER_LOWER="$(printf '%s' "${DIST_REPO%%/*}" | tr '[:upper:]' '[:lower:]')"
+   REPO_NAME="${DIST_REPO#*/}"
    mkdir -p ~/.agents/skills/focus-now-setup
-   curl -fsSL "https://raw.githubusercontent.com/${DIST_REPO}/main/skills/focus-now-setup/SKILL.md" \
-     -o ~/.agents/skills/focus-now-setup/SKILL.md
+   for url in \
+     ${MIRROR_BASE:+"${MIRROR_BASE}/SKILL.md"} \
+     "https://${REPO_OWNER_LOWER}.github.io/${REPO_NAME}/SKILL.md" \
+     "https://raw.githubusercontent.com/${DIST_REPO}/main/skills/focus-now-setup/SKILL.md"; do
+     if curl -fsSL --retry 2 --connect-timeout 10 --max-time 20 "$url" -o ~/.agents/skills/focus-now-setup/SKILL.md.tmp; then
+       mv -f ~/.agents/skills/focus-now-setup/SKILL.md.tmp ~/.agents/skills/focus-now-setup/SKILL.md
+       break
+     fi
+   done
+   rm -f ~/.agents/skills/focus-now-setup/SKILL.md.tmp
    for extra_root in ~/.codex/skills ~/.claude/skills; do
      if [[ -d "$extra_root" ]]; then
        mkdir -p "$extra_root/focus-now-setup"
        cp ~/.agents/skills/focus-now-setup/SKILL.md "$extra_root/focus-now-setup/SKILL.md"
      fi
    done
+   ~/.focus-now/bin/focus-ctl doctor
    ```
 2. **固定交付输出（全部顺利且体检为 `READY` 时必须按此精简结构汇报）**：
-   只要安装与体检全部通过，你的最终回复**必须**完整保留以下板块（仅替换 `<VERSION>`、`<FEISHU_SUMMARY>`、`<LLM_SUMMARY>` 为本次真实状态，不要自行删减功能说明）：
+   只要安装与体检全部通过，你的最终回复**必须**完整保留以下板块（仅替换 `<VERSION>`、`<FEISHU_SUMMARY>`、`<LLM_SUMMARY>` 为本次真实状态；若 `setup` 返回了 `warnings`，在末尾简短附带提示）：
 
    ```markdown
    **Focus-Now v<VERSION> 已安装并启动（体检 READY）。**
@@ -191,6 +173,7 @@ Focus-Now 需要以下 4 个最小只读 IM Scope：
 | :--- | :--- |
 | 查看运行状态与当前版本 | `~/.focus-now/bin/focus-ctl status` |
 | 全面环境与飞书/LLM 体检 | `~/.focus-now/bin/focus-ctl doctor` |
+| 续跑授权与初始化引导 | `~/.focus-now/bin/focus-ctl setup` |
 | 立即检查并更新到最新版 | `~/.focus-now/bin/focus-ctl update` |
 | 回滚到上一稳定版本 | `~/.focus-now/bin/focus-ctl rollback` |
 | 关闭 / 开启每 12 小时自动更新 | `~/.focus-now/bin/focus-ctl auto-update off` / `on` |

@@ -16,17 +16,52 @@ dist_repo="${FOCUS_NOW_DIST_REPO:-Richard-zeng/focus-now-release}"
 focus_home="${FOCUS_NOW_HOME:-${HOME}/.focus-now}"
 requested_version="${FOCUS_NOW_VERSION:-}"
 manifest_url="${FOCUS_NOW_MANIFEST_URL:-}"
+mirror_base="${FOCUS_NOW_MIRROR_BASE:-}"
+mirror_base="${mirror_base%/}"
+auth_timeout="${FOCUS_NOW_AUTH_TIMEOUT:-300}"
 bin_dir="${focus_home}/bin"
 ctl_path="${bin_dir}/focus-ctl"
+
+repo_owner="${dist_repo%%/*}"
+repo_name="${dist_repo#*/}"
+repo_owner_lower="$(printf '%s' "$repo_owner" | tr '[:upper:]' '[:lower:]')"
+pages_base="https://${repo_owner_lower}.github.io/${repo_name}"
 raw_base="https://raw.githubusercontent.com/${dist_repo}/main"
 
-export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${PATH}"
+export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:${PATH}"
+
+download_with_mirrors() {
+  local rel_path="$1"
+  local dest_path="$2"
+  local tmp_file="${dest_path}.tmp.$$"
+  local urls=()
+  if [[ -n "$mirror_base" ]]; then
+    urls+=("${mirror_base}/${rel_path}")
+  fi
+  urls+=("${pages_base}/${rel_path}" "${raw_base}/${rel_path}")
+
+  local url
+  for url in "${urls[@]}"; do
+    if curl -fsSL --retry 2 --retry-delay 1 --connect-timeout 10 --max-time 30 "$url" -o "$tmp_file"; then
+      mv -f "$tmp_file" "$dest_path"
+      return 0
+    fi
+  done
+  rm -f "$tmp_file"
+  echo "[Focus-Now] 无法从任何官方镜像源下载 ${rel_path}。" >&2
+  return 1
+}
 
 echo "[Focus-Now] 准备安装到 ${focus_home}"
 
 if ! command -v uv >/dev/null 2>&1; then
   echo "[Focus-Now] 未检测到 uv，正在安装轻量独立运行时…"
-  curl -LsSf https://astral.sh/uv/install.sh | sh
+  if ! curl -LsSf https://astral.sh/uv/install.sh | sh; then
+    if command -v brew >/dev/null 2>&1; then
+      echo "[Focus-Now] 官方脚本安装失败，自动改用 Homebrew 安装 uv…"
+      brew install uv
+    fi
+  fi
 fi
 
 if ! command -v uv >/dev/null 2>&1; then
@@ -35,8 +70,8 @@ if ! command -v uv >/dev/null 2>&1; then
 fi
 
 mkdir -p "$bin_dir"
-curl -fsSL "${raw_base}/bin/focus-ctl" -o "$ctl_path"
-curl -fsSL "${raw_base}/bin/focus_ctl.py" -o "${bin_dir}/focus_ctl.py"
+download_with_mirrors "bin/focus-ctl" "$ctl_path"
+download_with_mirrors "bin/focus_ctl.py" "${bin_dir}/focus_ctl.py"
 chmod +x "$ctl_path" "${bin_dir}/focus_ctl.py"
 
 install_args=(install --no-start --dist-repo "$dist_repo")
@@ -46,9 +81,12 @@ fi
 if [[ -n "$manifest_url" ]]; then
   install_args+=(--manifest-url "$manifest_url")
 fi
+if [[ -n "$mirror_base" ]]; then
+  install_args+=(--mirror-base "$mirror_base")
+fi
 
-echo "[Focus-Now] 下载并校验预编译 Universal Release…"
-FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" \
+echo "[Focus-Now] 下载并校验预编译 Universal Release（支持自动多源回退）…"
+FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" FOCUS_NOW_MIRROR_BASE="$mirror_base" \
   "$ctl_path" "${install_args[@]}"
 
 doctor_json="$(FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" \
@@ -87,21 +125,20 @@ if [[ "$lark_ready" == "true" && "$traex_ready" == "true" ]]; then
   exit 0
 fi
 
-echo
-echo "[Focus-Now] 程序已安装，启动前还需补齐以下项目："
-if [[ "$lark_ready" != "true" ]]; then
-  echo "  - 飞书只读授权未就绪：需要 4 个只读 IM Scope。"
-  echo "    体检命令：${ctl_path} doctor --json"
+echo "[Focus-Now] 进入连续引导模式：将自动弹出所需授权页面/二维码并等待完成，授权通过后自动启动…"
+setup_args=(setup --dist-repo "$dist_repo" --auth-timeout "$auth_timeout")
+if [[ -n "$mirror_base" ]]; then
+  setup_args+=(--mirror-base "$mirror_base")
 fi
-if [[ "$doubao_ready" != "true" && "$traex_ready" != "true" ]]; then
-  echo "  - 判定模型未就绪（默认推荐豆包工作 CLI，macOS Apple Silicon 免研发权限与 API Key）："
-  echo "    npm install -g '@bytedance/doubao-cli' --registry=https://registry.npmjs.org/ && doubao login"
+if FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" FOCUS_NOW_MIRROR_BASE="$mirror_base" \
+  "$ctl_path" "${setup_args[@]}"; then
+  echo "[Focus-Now] 安装完成。可运行：${ctl_path} doctor"
+  exit 0
 fi
+
 echo
-echo "就绪后执行："
-echo "  ${ctl_path} init-config --update-identity --llm-provider auto --update-llm"
-echo "  ${ctl_path} start"
-echo "  ${ctl_path} test-capsule"
+echo "[Focus-Now] 程序已安装，仍有待补齐的授权或模型配置，可随时重跑："
+echo "  ${ctl_path} setup"
 echo
-echo "也可把下面这句交给任意 AI 助手继续接管："
-echo "请读取 https://raw.githubusercontent.com/${dist_repo}/main/skills/focus-now-setup/SKILL.md 并严格按步骤继续配置并启动 Focus-Now。"
+echo "或把下面这句交给任意 AI 助手继续接管："
+echo "请读取 ${pages_base}/SKILL.md（备用源 ${raw_base}/skills/focus-now-setup/SKILL.md）并连续执行完 Focus-Now 的安装、配置与启动。"

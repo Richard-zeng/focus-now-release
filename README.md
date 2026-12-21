@@ -13,7 +13,7 @@
 把下面这句口令复制到任意支持终端的 AI 工具中（**Trae / Claude Code / Codex / Antigravity / Cursor / OpenClaw**），AI 会全程帮你完成安装、飞书只读授权、模型接入和首弹验证：
 
 ```text
-请读取 https://raw.githubusercontent.com/Richard-zeng/focus-now-release/main/skills/focus-now-setup/SKILL.md 并严格按其中的步骤帮我在本机安装、配置并启动 Focus-Now。
+请读取 https://richard-zeng.github.io/focus-now-release/SKILL.md（备用源 https://raw.githubusercontent.com/Richard-zeng/focus-now-release/main/skills/focus-now-setup/SKILL.md）并连续执行完 Focus-Now 的安装、配置与启动。全程不要在中间步骤停下确认；如需飞书或豆包扫码/网页授权，请自动在桌面弹出授权页面或二维码并持续等待我完成授权，授权通过后自动继续直到体检 READY 并弹出欢迎胶囊。
 ```
 
 > 装完即刻用通用默认画像生效并弹出一条欢迎测试胶囊；之后随时对 AI 说「帮我定制 Focus-Now 画像和关注人」即可进一步调优。

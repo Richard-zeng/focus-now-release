@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import platform
 import plistlib
+import queue
 import re
 import shutil
 import signal
@@ -25,13 +26,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 from typing import Any, Iterator
 import urllib.error
 import urllib.parse
 import urllib.request
 
-CTL_VERSION = "1.0.0"
+CTL_VERSION = "1.1.0"
 DEFAULT_DIST_REPO = "Richard-zeng/focus-now-release"
 DEFAULT_UPDATE_INTERVAL_SECONDS = 43200  # 12 hours
 DEFAULT_KEEP_RELEASES = 2
@@ -39,6 +41,12 @@ DEFAULT_BACKEND_HOST = "127.0.0.1"
 DEFAULT_BACKEND_PORT = 8765
 DEFAULT_CLIENT_PORT = 47891
 DEFAULT_HEALTH_TIMEOUT = 25.0
+DEFAULT_AUTH_TIMEOUT_SECONDS = 300.0
+DEFAULT_PYTHON_INSTALL_MIRROR = "https://registry.npmmirror.com/-/binary/python-build-standalone"
+FALLBACK_PYPI_INDEXES: tuple[str, ...] = (
+    "https://pypi.tuna.tsinghua.edu.cn/simple",
+    "https://mirrors.aliyun.com/pypi/simple/",
+)
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -234,6 +242,32 @@ def read_updater_state(paths: RuntimePaths) -> dict[str, Any]:
         return {}
 
 
+def normalize_mirror_base(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().rstrip("/")
+    if not cleaned:
+        return None
+    if not re.match(r"^(?:https?|file)://", cleaned):
+        return None
+    return cleaned
+
+
+def pages_base_for_repo(dist_repo: str) -> str:
+    parts = dist_repo.strip().strip("/").split("/")
+    if len(parts) != 2 or not all(parts):
+        return ""
+    owner, repo = parts
+    return f"https://{owner.lower()}.github.io/{repo}"
+
+
+def raw_base_for_repo(dist_repo: str) -> str:
+    parts = dist_repo.strip().strip("/").split("/")
+    if len(parts) != 2 or not all(parts):
+        return ""
+    return f"https://raw.githubusercontent.com/{parts[0]}/{parts[1]}/main"
+
+
 def load_updater_config(paths: RuntimePaths) -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "enabled": True,
@@ -241,6 +275,7 @@ def load_updater_config(paths: RuntimePaths) -> dict[str, Any]:
             os.getenv("FOCUS_NOW_UPDATE_INTERVAL_SECONDS", str(DEFAULT_UPDATE_INTERVAL_SECONDS))
         ),
         "dist_repo": paths.dist_repo,
+        "mirror_base": normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE")),
         "keep_releases": DEFAULT_KEEP_RELEASES,
         "defer_on_active_capsule": True,
     }
@@ -268,22 +303,30 @@ def load_updater_config(paths: RuntimePaths) -> dict[str, Any]:
                 pass
         elif key == "dist_repo" and val:
             cfg[key] = val
+        elif key == "mirror_base":
+            cfg[key] = normalize_mirror_base(val)
     return cfg
 
 
 def save_updater_config(paths: RuntimePaths, cfg: dict[str, Any]) -> Path:
     paths.config_dir.mkdir(parents=True, exist_ok=True)
-    rendered = "\n".join(
+    lines = [
+        "# Focus-Now 自动更新配置（每 12 小时静默检查新版本）",
+        f"enabled: {'true' if cfg.get('enabled', True) else 'false'}",
+        f"interval_seconds: {int(cfg.get('interval_seconds', DEFAULT_UPDATE_INTERVAL_SECONDS))}",
+        f"dist_repo: {json.dumps(str(cfg.get('dist_repo', paths.dist_repo)), ensure_ascii=False)}",
+    ]
+    mirror_base = normalize_mirror_base(cfg.get("mirror_base"))
+    if mirror_base:
+        lines.append(f"mirror_base: {json.dumps(mirror_base, ensure_ascii=False)}")
+    lines.extend(
         [
-            "# Focus-Now 自动更新配置（每 12 小时静默检查 GitHub Release）",
-            f"enabled: {'true' if cfg.get('enabled', True) else 'false'}",
-            f"interval_seconds: {int(cfg.get('interval_seconds', DEFAULT_UPDATE_INTERVAL_SECONDS))}",
-            f"dist_repo: {json.dumps(str(cfg.get('dist_repo', paths.dist_repo)), ensure_ascii=False)}",
             f"keep_releases: {max(2, int(cfg.get('keep_releases', DEFAULT_KEEP_RELEASES)))}",
             f"defer_on_active_capsule: {'true' if cfg.get('defer_on_active_capsule', True) else 'false'}",
             "",
         ]
     )
+    rendered = "\n".join(lines)
     paths.updater_config_file.write_text(rendered, encoding="utf-8")
     return paths.updater_config_file
 
@@ -566,6 +609,75 @@ def _resolve_url_or_path(raw: str, base_url: str | None = None) -> str:
     return Path(cleaned).expanduser().resolve().as_uri()
 
 
+def _curl_bin() -> str | None:
+    if Path("/usr/bin/curl").is_file() and os.access("/usr/bin/curl", os.X_OK):
+        return "/usr/bin/curl"
+    return shutil.which("curl")
+
+
+def _curl_fetch_bytes(url: str, timeout: float = 20.0) -> bytes:
+    curl = _curl_bin()
+    if not curl:
+        raise FocusCtlError("curl is not available for fallback")
+    connect_timeout = max(3, min(10, int(timeout)))
+    max_time = max(5, int(timeout))
+    res = subprocess.run(
+        [
+            curl,
+            "-fsSL",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "1",
+            "--connect-timeout",
+            str(connect_timeout),
+            "--max-time",
+            str(max_time),
+            "-A",
+            f"focus-ctl/{CTL_VERSION}",
+            url,
+        ],
+        capture_output=True,
+        timeout=max_time + 10,
+    )
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip() or f"exit={res.returncode}"
+        raise FocusCtlError(err)
+    return res.stdout
+
+
+def _curl_download_file(url: str, dest_path: Path, timeout: float = 60.0) -> None:
+    curl = _curl_bin()
+    if not curl:
+        raise FocusCtlError("curl is not available for fallback")
+    connect_timeout = max(3, min(12, int(timeout)))
+    max_time = max(10, int(timeout))
+    res = subprocess.run(
+        [
+            curl,
+            "-fsSL",
+            "--retry",
+            "2",
+            "--retry-delay",
+            "1",
+            "--connect-timeout",
+            str(connect_timeout),
+            "--max-time",
+            str(max_time),
+            "-A",
+            f"focus-ctl/{CTL_VERSION}",
+            "-o",
+            str(dest_path),
+            url,
+        ],
+        capture_output=True,
+        timeout=max_time + 15,
+    )
+    if res.returncode != 0:
+        err = res.stderr.decode("utf-8", errors="replace").strip() or f"exit={res.returncode}"
+        raise FocusCtlError(err)
+
+
 def fetch_bytes(url: str, timeout: float = 20.0) -> bytes:
     resolved = _resolve_url_or_path(url)
     req = urllib.request.Request(
@@ -575,8 +687,24 @@ def fetch_bytes(url: str, timeout: float = 20.0) -> bytes:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
-    except urllib.error.URLError as exc:
+    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+        if resolved.startswith(("http://", "https://")):
+            try:
+                return _curl_fetch_bytes(resolved, timeout=timeout)
+            except Exception as curl_exc:
+                raise FocusCtlError(f"Failed to fetch {resolved}: urllib={exc}; curl={curl_exc}") from exc
         raise FocusCtlError(f"Failed to fetch {resolved}: {exc}") from exc
+
+
+def _sha256_file(path: Path) -> str:
+    hasher = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            hasher.update(chunk)
+    return hasher.hexdigest().lower()
 
 
 def download_and_verify(
@@ -586,39 +714,124 @@ def download_and_verify(
     *,
     base_url: str | None = None,
     timeout: float = 60.0,
+    fallback_urls: tuple[str, ...] | list[str] = (),
 ) -> Path:
-    resolved = _resolve_url_or_path(url, base_url=base_url)
+    candidates: list[str] = []
+    for raw_url in (url, *fallback_urls):
+        if not raw_url:
+            continue
+        resolved = _resolve_url_or_path(raw_url, base_url=base_url)
+        if resolved not in candidates:
+            candidates.append(resolved)
+
     dest_path.parent.mkdir(parents=True, exist_ok=True)
-    req = urllib.request.Request(
-        resolved,
-        headers={"User-Agent": f"focus-ctl/{CTL_VERSION}"},
-    )
-    hasher = hashlib.sha256()
     tmp_path = dest_path.parent / f".{dest_path.name}.part.{os.getpid()}"
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_path.open("wb") as out:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                hasher.update(chunk)
-                out.write(chunk)
-    except Exception as exc:
-        if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
-        raise FocusCtlError(f"Failed to download {resolved}: {exc}") from exc
+    errors: list[str] = []
+    last_checksum_error: ChecksumMismatchError | None = None
 
-    digest = hasher.hexdigest().lower()
-    if expected_sha256:
-        expected_clean = expected_sha256.strip().lower()
-        if digest != expected_clean:
-            tmp_path.unlink(missing_ok=True)
-            raise ChecksumMismatchError(
-                f"SHA-256 mismatch for {dest_path.name}: expected {expected_clean}, got {digest}"
-            )
+    for candidate in candidates:
+        req = urllib.request.Request(
+            candidate,
+            headers={"User-Agent": f"focus-ctl/{CTL_VERSION}"},
+        )
+        hasher = hashlib.sha256()
+        downloaded = False
+        urllib_exc: Exception | None = None
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp, tmp_path.open("wb") as out:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    out.write(chunk)
+            digest = hasher.hexdigest().lower()
+            downloaded = True
+        except Exception as exc:
+            urllib_exc = exc
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            if candidate.startswith(("http://", "https://")):
+                try:
+                    _curl_download_file(candidate, tmp_path, timeout=timeout)
+                    digest = _sha256_file(tmp_path)
+                    downloaded = True
+                except Exception as curl_exc:
+                    if tmp_path.exists():
+                        tmp_path.unlink(missing_ok=True)
+                    errors.append(f"{candidate}: urllib={urllib_exc}; curl={curl_exc}")
+            else:
+                errors.append(f"{candidate}: {urllib_exc}")
 
-    os.replace(tmp_path, dest_path)
-    return dest_path
+        if not downloaded:
+            continue
+
+        if expected_sha256:
+            expected_clean = expected_sha256.strip().lower()
+            if digest != expected_clean:
+                tmp_path.unlink(missing_ok=True)
+                last_checksum_error = ChecksumMismatchError(
+                    f"SHA-256 mismatch for {dest_path.name}: expected {expected_clean}, got {digest}"
+                )
+                errors.append(f"{candidate}: {last_checksum_error}")
+                continue
+
+        os.replace(tmp_path, dest_path)
+        return dest_path
+
+    if last_checksum_error is not None and len(errors) == 1:
+        raise last_checksum_error
+    if last_checksum_error is not None and all("SHA-256 mismatch" in item for item in errors):
+        raise last_checksum_error
+    raise FocusCtlError(f"Failed to download {dest_path.name} from all sources: {' | '.join(errors)}")
+
+
+def resolve_manifest_urls(
+    paths: RuntimePaths,
+    *,
+    manifest_url: str | None = None,
+    version: str | None = None,
+    mirror_base: str | None = None,
+) -> list[str]:
+    if manifest_url:
+        return [_resolve_url_or_path(manifest_url)]
+    env_url = os.getenv("FOCUS_NOW_MANIFEST_URL", "").strip()
+    if env_url:
+        return [_resolve_url_or_path(env_url)]
+    cfg = load_updater_config(paths)
+    repo = str(cfg.get("dist_repo") or paths.dist_repo).strip()
+    effective_mirror = (
+        normalize_mirror_base(mirror_base)
+        or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
+        or normalize_mirror_base(cfg.get("mirror_base"))
+    )
+    pages_base = pages_base_for_repo(repo)
+    raw_base = raw_base_for_repo(repo)
+
+    urls: list[str] = []
+    if version:
+        norm = normalize_version(version)
+        urls.append(f"https://github.com/{repo}/releases/download/v{norm}/manifest.json")
+        if effective_mirror:
+            urls.append(f"{effective_mirror}/releases/latest/manifest.json")
+        if pages_base:
+            urls.append(f"{pages_base}/releases/latest/manifest.json")
+        if raw_base:
+            urls.append(f"{raw_base}/docs/releases/latest/manifest.json")
+    else:
+        if effective_mirror:
+            urls.append(f"{effective_mirror}/releases/latest/manifest.json")
+        if pages_base:
+            urls.append(f"{pages_base}/releases/latest/manifest.json")
+        if raw_base:
+            urls.append(f"{raw_base}/docs/releases/latest/manifest.json")
+        urls.append(f"https://github.com/{repo}/releases/latest/download/manifest.json")
+
+    deduped: list[str] = []
+    for item in urls:
+        if item and item not in deduped:
+            deduped.append(item)
+    return deduped
 
 
 def resolve_manifest_url(
@@ -626,18 +839,14 @@ def resolve_manifest_url(
     *,
     manifest_url: str | None = None,
     version: str | None = None,
+    mirror_base: str | None = None,
 ) -> str:
-    if manifest_url:
-        return _resolve_url_or_path(manifest_url)
-    env_url = os.getenv("FOCUS_NOW_MANIFEST_URL", "").strip()
-    if env_url:
-        return _resolve_url_or_path(env_url)
-    cfg = load_updater_config(paths)
-    repo = str(cfg.get("dist_repo") or paths.dist_repo).strip()
-    if version:
-        norm = normalize_version(version)
-        return f"https://github.com/{repo}/releases/download/v{norm}/manifest.json"
-    return f"https://github.com/{repo}/releases/latest/download/manifest.json"
+    return resolve_manifest_urls(
+        paths,
+        manifest_url=manifest_url,
+        version=version,
+        mirror_base=mirror_base,
+    )[0]
 
 
 def fetch_manifest(manifest_url: str, timeout: float = 15.0) -> tuple[dict[str, Any], str]:
@@ -652,6 +861,68 @@ def fetch_manifest(manifest_url: str, timeout: float = 15.0) -> tuple[dict[str, 
     # Normalize version early to fail fast on malformed manifests
     data["version"] = normalize_version(str(data["version"]))
     return data, resolved
+
+
+def fetch_manifest_with_fallback(
+    manifest_urls: list[str] | tuple[str, ...],
+    *,
+    timeout: float = 15.0,
+    expected_version: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    if not manifest_urls:
+        raise FocusCtlError("No manifest URL candidates provided")
+    norm_expected = normalize_version(expected_version) if expected_version else None
+    if len(manifest_urls) == 1:
+        data, resolved = fetch_manifest(manifest_urls[0], timeout=timeout)
+        if norm_expected and data["version"] != norm_expected:
+            raise FocusCtlError(
+                f"Manifest at {resolved} has version {data['version']}, expected {norm_expected}"
+            )
+        return data, resolved
+
+    errors: list[str] = []
+    for candidate in manifest_urls:
+        try:
+            data, resolved = fetch_manifest(candidate, timeout=timeout)
+            if norm_expected and data["version"] != norm_expected:
+                errors.append(f"{resolved}: version mismatch ({data['version']} != {norm_expected})")
+                continue
+            return data, resolved
+        except FocusCtlError as exc:
+            errors.append(f"{candidate}: {exc}")
+    raise FocusCtlError(f"Failed to fetch release manifest from all mirrors: {' | '.join(errors)}")
+
+
+def build_asset_fallback_urls(
+    paths: RuntimePaths,
+    *,
+    version: str,
+    filename: str,
+    manifest_base_url: str,
+    mirror_base: str | None = None,
+) -> list[str]:
+    if not manifest_base_url.startswith(("http://", "https://")):
+        return []
+    cfg = load_updater_config(paths)
+    repo = str(cfg.get("dist_repo") or paths.dist_repo).strip()
+    effective_mirror = (
+        normalize_mirror_base(mirror_base)
+        or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
+        or normalize_mirror_base(cfg.get("mirror_base"))
+    )
+    pages_base = pages_base_for_repo(repo)
+    raw_base = raw_base_for_repo(repo)
+    norm = normalize_version(version)
+
+    fallbacks: list[str] = []
+    if effective_mirror:
+        fallbacks.append(f"{effective_mirror}/releases/latest/{filename}")
+    if pages_base:
+        fallbacks.append(f"{pages_base}/releases/latest/{filename}")
+    if raw_base:
+        fallbacks.append(f"{raw_base}/docs/releases/latest/{filename}")
+    fallbacks.append(f"https://github.com/{repo}/releases/download/v{norm}/{filename}")
+    return fallbacks
 
 
 def select_macos_app_asset(manifest: dict[str, Any], machine_arch: str | None = None) -> dict[str, Any]:
@@ -735,6 +1006,12 @@ def stage_release(
             downloads_dir / wheel_name,
             wheel_info.get("sha256"),
             base_url=manifest_base_url,
+            fallback_urls=build_asset_fallback_urls(
+                paths,
+                version=version,
+                filename=wheel_name,
+                manifest_base_url=manifest_base_url,
+            ),
         )
 
         app_archive_name = str(app_info.get("filename") or f"FocusNow-{version}-macos.tar.gz")
@@ -743,39 +1020,65 @@ def stage_release(
             downloads_dir / app_archive_name,
             app_info.get("sha256"),
             base_url=manifest_base_url,
+            fallback_urls=build_asset_fallback_urls(
+                paths,
+                version=version,
+                filename=app_archive_name,
+                manifest_base_url=manifest_base_url,
+            ),
         )
 
         if ctl_info and ctl_info.get("url"):
+            ctl_name = str(ctl_info.get("filename") or "focus_ctl.py")
             staged_ctl_path = download_and_verify(
                 str(ctl_info["url"]),
                 staging_dir / "focus_ctl.py",
                 ctl_info.get("sha256"),
                 base_url=manifest_base_url,
+                fallback_urls=build_asset_fallback_urls(
+                    paths,
+                    version=version,
+                    filename=ctl_name,
+                    manifest_base_url=manifest_base_url,
+                ),
             )
 
-        # Build isolated Python 3.12 venv and install wheel
+        # Build isolated Python 3.12 venv and install wheel (with mirror fallbacks)
         backend_dir = staging_dir / "backend"
         venv_dir = backend_dir / ".venv"
         backend_dir.mkdir(parents=True, exist_ok=True)
 
-        venv_cmd = [uv_bin, "venv", "--relocatable", "--python", "3.12", str(venv_dir)]
-        venv_res = subprocess.run(venv_cmd, capture_output=True, text=True)
-        if venv_res.returncode != 0:
-            # Fallback to any uv-managed >=3.12 interpreter if exact 3.12 tag differs
-            venv_res = subprocess.run(
-                [uv_bin, "venv", "--relocatable", "--python", ">=3.12", str(venv_dir)],
-                capture_output=True,
-                text=True,
+        venv_attempts: list[tuple[list[str], dict[str, str] | None]] = [
+            ([uv_bin, "venv", "--relocatable", "--python", "3.12", str(venv_dir)], None),
+            ([uv_bin, "venv", "--relocatable", "--python", ">=3.12", str(venv_dir)], None),
+        ]
+        if not os.getenv("UV_PYTHON_INSTALL_MIRROR", "").strip():
+            mirror_env = os.environ.copy()
+            mirror_env["UV_PYTHON_INSTALL_MIRROR"] = DEFAULT_PYTHON_INSTALL_MIRROR
+            venv_attempts.append(
+                ([uv_bin, "venv", "--relocatable", "--python", "3.12", str(venv_dir)], mirror_env)
             )
-            if venv_res.returncode != 0:
-                raise FocusCtlError(f"uv venv failed: {venv_res.stderr.strip() or venv_res.stdout.strip()}")
+        venv_res: subprocess.CompletedProcess[str] | None = None
+        for cmd, cmd_env in venv_attempts:
+            venv_res = subprocess.run(cmd, capture_output=True, text=True, env=cmd_env)
+            if venv_res.returncode == 0:
+                break
+        if venv_res is None or venv_res.returncode != 0:
+            detail = (venv_res.stderr.strip() or venv_res.stdout.strip()) if venv_res else "unknown error"
+            raise FocusCtlError(f"uv venv failed: {detail}")
 
-        pip_cmd = [uv_bin, "pip", "install", "--python", str(venv_dir / "bin" / "python"), str(wheel_path)]
-        pip_res = subprocess.run(pip_cmd, capture_output=True, text=True)
-        if pip_res.returncode != 0:
-            raise FocusCtlError(
-                f"uv pip install wheel failed: {pip_res.stderr.strip() or pip_res.stdout.strip()}"
-            )
+        pip_base = [uv_bin, "pip", "install", "--python", str(venv_dir / "bin" / "python")]
+        pip_attempts: list[list[str]] = [[*pip_base, str(wheel_path)]]
+        for mirror_index in FALLBACK_PYPI_INDEXES:
+            pip_attempts.append([*pip_base, "--default-index", mirror_index, str(wheel_path)])
+        pip_res: subprocess.CompletedProcess[str] | None = None
+        for cmd in pip_attempts:
+            pip_res = subprocess.run(cmd, capture_output=True, text=True)
+            if pip_res.returncode == 0:
+                break
+        if pip_res is None or pip_res.returncode != 0:
+            detail = (pip_res.stderr.strip() or pip_res.stdout.strip()) if pip_res else "unknown error"
+            raise FocusCtlError(f"uv pip install wheel failed: {detail}")
 
         focus_serve_bin = venv_dir / "bin" / "focus-serve"
         if not focus_serve_bin.exists():
@@ -969,6 +1272,15 @@ def build_launchagent_plists(paths: RuntimePaths) -> dict[str, dict[str, Any]]:
         },
     }
 
+    updater_env: dict[str, str] = {
+        "PATH": runtime_path,
+        "FOCUS_NOW_HOME": str(paths.home),
+        "FOCUS_NOW_DIST_REPO": str(updater_cfg.get("dist_repo") or paths.dist_repo),
+    }
+    mirror_base = normalize_mirror_base(updater_cfg.get("mirror_base"))
+    if mirror_base:
+        updater_env["FOCUS_NOW_MIRROR_BASE"] = mirror_base
+
     updater_plist = {
         "Label": UPDATER_LABEL,
         "ProgramArguments": [
@@ -980,11 +1292,7 @@ def build_launchagent_plists(paths: RuntimePaths) -> dict[str, dict[str, Any]]:
         "StartInterval": interval,
         "StandardOutPath": str(paths.data_dir / "updater.stdout.log"),
         "StandardErrorPath": str(paths.data_dir / "updater.stderr.log"),
-        "EnvironmentVariables": {
-            "PATH": runtime_path,
-            "FOCUS_NOW_HOME": str(paths.home),
-            "FOCUS_NOW_DIST_REPO": str(updater_cfg.get("dist_repo") or paths.dist_repo),
-        },
+        "EnvironmentVariables": updater_env,
     }
 
     return {
@@ -1687,50 +1995,98 @@ def init_default_configs(
     return written
 
 
+def _install_release(
+    paths: RuntimePaths,
+    *,
+    manifest_url: str | None = None,
+    version: str | None = None,
+    mirror_base: str | None = None,
+    force: bool = False,
+    no_launchagents: bool = False,
+    no_start: bool = False,
+    no_client: bool = False,
+) -> dict[str, Any]:
+    paths.ensure_base_dirs()
+    effective_mirror = normalize_mirror_base(mirror_base) or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
+    prev_mirror_env = os.environ.get("FOCUS_NOW_MIRROR_BASE")
+    if effective_mirror:
+        os.environ["FOCUS_NOW_MIRROR_BASE"] = effective_mirror
+    try:
+        manifest_urls = resolve_manifest_urls(
+            paths,
+            manifest_url=manifest_url,
+            version=version,
+            mirror_base=effective_mirror,
+        )
+        manifest, resolved_url = fetch_manifest_with_fallback(
+            manifest_urls,
+            expected_version=version,
+        )
+        target_version = manifest["version"]
+
+        append_updater_log(paths, f"install started: target=v{target_version}, manifest={resolved_url}")
+        release_dir, staged_ctl = stage_release(paths, manifest, resolved_url, force=force)
+        atomic_symlink(release_dir, paths.current_link)
+        _self_update_ctl(paths, staged_ctl)
+
+        # Ensure default configs exist without overwriting existing personalized files
+        init_default_configs(paths, llm_provider="auto", force=False)
+        if effective_mirror:
+            cfg = load_updater_config(paths)
+            if normalize_mirror_base(cfg.get("mirror_base")) != effective_mirror:
+                cfg["mirror_base"] = effective_mirror
+                save_updater_config(paths, cfg)
+
+        use_launchd = (not no_launchagents) and platform.system() == "Darwin"
+        if use_launchd:
+            write_launchagent_plists(paths)
+
+        if not no_start:
+            start_services(
+                paths,
+                use_launchagents=use_launchd,
+                start_client=not no_client,
+                verify_version=target_version,
+            )
+
+        write_updater_state(
+            paths,
+            {
+                "current_version": target_version,
+                "last_checked_at": utc_now_iso(),
+                "last_updated_at": utc_now_iso(),
+                "last_status": "installed",
+                "last_error": None,
+            },
+        )
+        append_updater_log(paths, f"install succeeded: v{target_version}")
+        return {
+            "ok": True,
+            "action": "install",
+            "version": target_version,
+            "manifest_url": resolved_url,
+            "home": str(paths.home),
+        }
+    finally:
+        if prev_mirror_env is None:
+            os.environ.pop("FOCUS_NOW_MIRROR_BASE", None)
+        else:
+            os.environ["FOCUS_NOW_MIRROR_BASE"] = prev_mirror_env
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     paths = resolve_paths(args.dist_repo)
-    paths.ensure_base_dirs()
-
-    manifest_url = resolve_manifest_url(
+    payload = _install_release(
         paths,
         manifest_url=args.manifest_url,
         version=args.version,
+        mirror_base=getattr(args, "mirror_base", None),
+        force=args.force,
+        no_launchagents=args.no_launchagents,
+        no_start=args.no_start,
+        no_client=args.no_client,
     )
-    manifest, resolved_url = fetch_manifest(manifest_url)
-    target_version = manifest["version"]
-
-    append_updater_log(paths, f"install started: target=v{target_version}, manifest={resolved_url}")
-    release_dir, staged_ctl = stage_release(paths, manifest, resolved_url, force=args.force)
-    atomic_symlink(release_dir, paths.current_link)
-    _self_update_ctl(paths, staged_ctl)
-
-    # Ensure default configs exist without overwriting existing personalized files
-    init_default_configs(paths, llm_provider="auto", force=False)
-
-    use_launchd = (not args.no_launchagents) and platform.system() == "Darwin"
-    if use_launchd:
-        write_launchagent_plists(paths)
-
-    if not args.no_start:
-        start_services(
-            paths,
-            use_launchagents=use_launchd,
-            start_client=not args.no_client,
-            verify_version=target_version,
-        )
-
-    write_updater_state(
-        paths,
-        {
-            "current_version": target_version,
-            "last_checked_at": utc_now_iso(),
-            "last_updated_at": utc_now_iso(),
-            "last_status": "installed",
-            "last_error": None,
-        },
-    )
-    append_updater_log(paths, f"install succeeded: v{target_version}")
-    print(json.dumps({"ok": True, "action": "install", "version": target_version, "home": str(paths.home)}, ensure_ascii=False))
+    print(json.dumps(payload, ensure_ascii=False))
     return 0
 
 
@@ -1751,52 +2107,67 @@ def cmd_update(args: argparse.Namespace) -> int:
             return 0
 
         current_ver = get_installed_version(paths)
-        manifest_url = resolve_manifest_url(
-            paths,
-            manifest_url=args.manifest_url,
-            version=args.version,
-        )
+        effective_mirror = normalize_mirror_base(getattr(args, "mirror_base", None))
+        prev_mirror_env = os.environ.get("FOCUS_NOW_MIRROR_BASE")
+        if effective_mirror:
+            os.environ["FOCUS_NOW_MIRROR_BASE"] = effective_mirror
         try:
-            manifest, resolved_url = fetch_manifest(manifest_url)
-        except Exception as exc:
-            append_updater_log(paths, f"update check failed: {exc}")
-            write_updater_state(
+            manifest_urls = resolve_manifest_urls(
                 paths,
-                {
-                    "last_checked_at": utc_now_iso(),
-                    "last_status": "check_failed",
-                    "last_error": str(exc),
-                },
+                manifest_url=args.manifest_url,
+                version=args.version,
+                mirror_base=effective_mirror,
             )
-            raise
-
-        target_ver = manifest["version"]
-        if not args.force and not is_newer_version(target_ver, current_ver):
-            write_updater_state(
-                paths,
-                {
-                    "current_version": current_ver,
-                    "last_checked_at": utc_now_iso(),
-                    "last_status": "up_to_date",
-                    "last_error": None,
-                },
-            )
-            print(
-                json.dumps(
-                    {
-                        "ok": True,
-                        "action": "update",
-                        "status": "up_to_date",
-                        "current_version": current_ver,
-                        "latest_version": target_ver,
-                    },
-                    ensure_ascii=False,
+            try:
+                manifest, resolved_url = fetch_manifest_with_fallback(
+                    manifest_urls,
+                    expected_version=args.version,
                 )
-            )
-            return 0
+            except Exception as exc:
+                append_updater_log(paths, f"update check failed: {exc}")
+                write_updater_state(
+                    paths,
+                    {
+                        "last_checked_at": utc_now_iso(),
+                        "last_status": "check_failed",
+                        "last_error": str(exc),
+                    },
+                )
+                raise
 
-        append_updater_log(paths, f"update staging: {current_ver} -> {target_ver}")
-        release_dir, staged_ctl = stage_release(paths, manifest, resolved_url, force=args.force)
+            target_ver = manifest["version"]
+            if not args.force and not is_newer_version(target_ver, current_ver):
+                write_updater_state(
+                    paths,
+                    {
+                        "current_version": current_ver,
+                        "last_checked_at": utc_now_iso(),
+                        "last_status": "up_to_date",
+                        "last_error": None,
+                    },
+                )
+                print(
+                    json.dumps(
+                        {
+                            "ok": True,
+                            "action": "update",
+                            "status": "up_to_date",
+                            "current_version": current_ver,
+                            "latest_version": target_ver,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 0
+
+            append_updater_log(paths, f"update staging: {current_ver} -> {target_ver} (manifest={resolved_url})")
+            release_dir, staged_ctl = stage_release(paths, manifest, resolved_url, force=args.force)
+        finally:
+            if effective_mirror:
+                if prev_mirror_env is None:
+                    os.environ.pop("FOCUS_NOW_MIRROR_BASE", None)
+                else:
+                    os.environ["FOCUS_NOW_MIRROR_BASE"] = prev_mirror_env
 
         # Defer silent restart while an alert capsule is actively visible on screen
         client_health_before = http_get_json(paths.client_health_url, timeout=1.5)
@@ -2232,6 +2603,805 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     return 0
 
 
+_URL_RE = re.compile(r"https?://[^\s\"'<>()]+")
+_QR_IMAGE_RE = re.compile(r"QR_IMAGE\s*=\s*(.+)")
+
+
+def _progress_log(message: str) -> None:
+    print(f"[Focus-Now] {message}", file=sys.stderr, flush=True)
+
+
+def find_npm_bin() -> str | None:
+    extra_bins: list[str] = [
+        "~/.volta/bin/npm",
+        "~/.npm-global/bin/npm",
+        "~/.local/bin/npm",
+        "/opt/homebrew/bin/npm",
+        "/usr/local/bin/npm",
+    ]
+    nvm_root = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_root.is_dir():
+        for node_bin in sorted(nvm_root.glob("*/bin/npm"), reverse=True)[:4]:
+            extra_bins.append(str(node_bin))
+    return find_executable("npm", tuple(extra_bins))
+
+
+def open_on_desktop(target: str, *, app: str | None = None) -> bool:
+    """Open a URL or image file on macOS desktop without raising."""
+    if platform.system() != "Darwin":
+        return False
+    cmd = ["open", "-a", app, target] if app else ["open", target]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+def _ensure_npm_bin() -> str | None:
+    npm_bin = find_npm_bin()
+    if npm_bin:
+        return npm_bin
+    brew_bin = find_executable("brew", ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"))
+    if not brew_bin:
+        return None
+    _progress_log("未检测到 npm，尝试通过 Homebrew 自动安装 node…")
+    try:
+        res = subprocess.run([brew_bin, "install", "node"], capture_output=True, text=True, timeout=240)
+        if res.returncode == 0:
+            return find_npm_bin()
+    except Exception:
+        pass
+    return None
+
+
+def _npm_install_global(
+    package: str,
+    *,
+    registries: tuple[str, ...] = ("", "https://registry.npmmirror.com", "https://registry.npmjs.org/"),
+) -> tuple[bool, str]:
+    npm_bin = _ensure_npm_bin()
+    if not npm_bin:
+        return False, "npm not found on PATH (install Node.js first)"
+
+    env = os.environ.copy()
+    env["PATH"] = discover_runtime_path()
+    last_err = ""
+    for reg in registries:
+        cmd = [npm_bin, "install", "-g", package]
+        if reg:
+            cmd.extend(["--registry", reg])
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
+        except Exception as exc:
+            last_err = str(exc)
+            continue
+        if res.returncode == 0:
+            return True, "installed"
+        combined = (res.stderr or "") + "\n" + (res.stdout or "")
+        last_err = combined.strip()[-400:]
+        if any(marker in combined.lower() for marker in ("eacces", "eperm", "permission denied")):
+            prefix = Path.home() / ".npm-global"
+            prefix.mkdir(parents=True, exist_ok=True)
+            prefix_cmd = [npm_bin, "install", "-g", "--prefix", str(prefix), package]
+            if reg:
+                prefix_cmd.extend(["--registry", reg])
+            try:
+                res2 = subprocess.run(prefix_cmd, capture_output=True, text=True, env=env, timeout=180)
+                if res2.returncode == 0:
+                    return True, f"installed_user_prefix:{prefix}"
+                last_err = ((res2.stderr or "") + "\n" + (res2.stdout or "")).strip()[-400:]
+            except Exception as exc:
+                last_err = str(exc)
+    return False, last_err or f"npm install failed for {package}"
+
+
+def _extract_json_object(raw: str) -> dict[str, Any]:
+    text = (raw or "").strip()
+    if not text:
+        return {}
+    try:
+        loaded = json.loads(text)
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            loaded = json.loads(text[start : end + 1])
+            return loaded if isinstance(loaded, dict) else {}
+        except Exception:
+            pass
+    return {}
+
+
+def _extract_field_recursive(payload: Any, keys: tuple[str, ...]) -> str | None:
+    if isinstance(payload, dict):
+        for key in keys:
+            val = payload.get(key)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+        for val in payload.values():
+            found = _extract_field_recursive(val, keys)
+            if found:
+                return found
+    elif isinstance(payload, list):
+        for item in payload:
+            found = _extract_field_recursive(item, keys)
+            if found:
+                return found
+    return None
+
+
+def _stream_command_with_popup(
+    cmd: list[str],
+    *,
+    env: dict[str, str],
+    cwd: str | None,
+    timeout_seconds: float,
+    on_line: Any,
+) -> tuple[int, list[str], bool]:
+    """Run a command, streaming merged stdout/stderr line-by-line until exit or timeout."""
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+        env=env,
+        cwd=cwd,
+    )
+    lines: list[str] = []
+    q: queue.Queue[str | None] = queue.Queue()
+
+    def _reader() -> None:
+        assert proc.stdout is not None
+        try:
+            for line in proc.stdout:
+                q.put(line)
+        finally:
+            q.put(None)
+
+    reader = threading.Thread(target=_reader, daemon=True)
+    reader.start()
+
+    deadline = time.monotonic() + max(5.0, timeout_seconds)
+    timed_out = False
+    eof = False
+    while not eof:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            break
+        try:
+            item = q.get(timeout=min(0.5, remaining))
+        except queue.Empty:
+            if proc.poll() is not None and not reader.is_alive():
+                break
+            continue
+        if item is None:
+            eof = True
+            break
+        lines.append(item.rstrip("\n"))
+        should_abort = on_line(item)
+        if should_abort:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+            break
+
+    rc = proc.wait(timeout=5) if proc.poll() is None else proc.returncode
+    return int(rc), lines, timed_out
+
+
+def _run_feishu_config_init(
+    lark_bin: str,
+    *,
+    auth_timeout: float,
+    allow_popup: bool,
+) -> dict[str, Any]:
+    env = os.environ.copy()
+    env["PATH"] = discover_runtime_path(resolved_lark_cli=lark_bin)
+    env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+    env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
+
+    def _attempt(extra_flags: list[str], remaining_sec: float) -> dict[str, Any]:
+        opened_urls: list[str] = []
+        popup_failed_url: str | None = None
+
+        def _handle_line(line: str) -> bool:
+            nonlocal popup_failed_url
+            for match in _URL_RE.findall(line):
+                url = match.rstrip(".,;)]}")
+                if url in opened_urls:
+                    continue
+                opened_urls.append(url)
+                if allow_popup:
+                    if open_on_desktop(url):
+                        _progress_log(f"已在浏览器弹出飞书应用初始化页面（{url}），请按页面提示完成确认，正在自动等待…")
+                    else:
+                        popup_failed_url = url
+                        return True
+            return False
+
+        rc, out_lines, timed_out = _stream_command_with_popup(
+            [lark_bin, "config", "init", "--new", *extra_flags],
+            env=env,
+            cwd=tempfile.gettempdir(),
+            timeout_seconds=remaining_sec,
+            on_line=_handle_line,
+        )
+        return {
+            "ok": rc == 0 and not timed_out and popup_failed_url is None,
+            "returncode": rc,
+            "timed_out": timed_out,
+            "opened_urls": opened_urls,
+            "popup_failed_url": popup_failed_url,
+            "output": "\n".join(out_lines[-20:]),
+        }
+
+    started = time.monotonic()
+    first = _attempt([], auth_timeout)
+    if not first["ok"] and "--force-init" in first["output"]:
+        rem = max(15.0, auth_timeout - (time.monotonic() - started))
+        return _attempt(["--force-init"], rem)
+    return first
+
+
+def _generate_feishu_qr_png(lark_bin: str, url: str) -> str | None:
+    qr_path = "/tmp/focus_now_feishu_qr.png"
+    env = os.environ.copy()
+    env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+    env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
+    try:
+        res = subprocess.run(
+            [lark_bin, "auth", "qrcode", url, "--output", qr_path],
+            capture_output=True,
+            text=True,
+            env=env,
+            cwd="/tmp",
+            timeout=10,
+        )
+        if res.returncode == 0 and Path(qr_path).is_file():
+            return qr_path
+    except Exception:
+        pass
+    return None
+
+
+def ensure_feishu_auth(
+    *,
+    auth_timeout: float = DEFAULT_AUTH_TIMEOUT_SECONDS,
+    allow_popup: bool = True,
+) -> dict[str, Any]:
+    """Ensure lark-cli is installed and authorized for the 4 read-only IM scopes, popping up & waiting."""
+    info = probe_lark_cli()
+    if info.get("user_ready"):
+        return {"ok": True, "status": "already_ready", "lark_cli": info, "warnings": []}
+
+    if not info.get("installed"):
+        _progress_log("未检测到可用的 @larksuite/cli，正在自动安装…")
+        installed_ok, detail = _npm_install_global("@larksuite/cli")
+        if not installed_ok:
+            return {"ok": False, "status": "lark_cli_install_failed", "step": "feishu_install", "error": detail}
+        info = probe_lark_cli()
+        if not info.get("installed") or not info.get("path"):
+            return {
+                "ok": False,
+                "status": "lark_cli_install_failed",
+                "step": "feishu_install",
+                "error": info.get("error") or "lark-cli still not discoverable after npm install",
+            }
+        if info.get("user_ready"):
+            return {"ok": True, "status": "already_ready", "lark_cli": info, "warnings": []}
+
+    lark_bin = str(info["path"])
+    env = os.environ.copy()
+    env["PATH"] = discover_runtime_path(resolved_lark_cli=lark_bin)
+    env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
+    env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
+    scope_str = " ".join(REQUIRED_FEISHU_IM_SCOPES)
+    deadline = time.monotonic() + max(20.0, auth_timeout)
+    opened_console_urls: set[str] = set()
+    did_config_init = False
+    warnings: list[str] = []
+    last_url: str | None = None
+    last_device_code: str | None = None
+    last_qr_path: str | None = None
+
+    while time.monotonic() < deadline:
+        init_res = subprocess.run(
+            [lark_bin, "auth", "login", "--scope", scope_str, "--no-wait", "--json"],
+            capture_output=True,
+            text=True,
+            env=env,
+            timeout=25,
+        )
+        raw_combined = "\n".join(part for part in (init_res.stdout, init_res.stderr) if part).strip()
+        payload = _extract_json_object(init_res.stdout) or _extract_json_object(raw_combined)
+        lowered = raw_combined.lower()
+
+        verification_url = _extract_field_recursive(
+            payload,
+            ("verification_uri_complete", "verification_url", "verificationUrl", "verificationUriComplete", "url"),
+        )
+        device_code = _extract_field_recursive(payload, ("device_code", "deviceCode"))
+        console_url = _extract_field_recursive(payload, ("console_url", "consoleUrl"))
+
+        if (
+            not verification_url
+            and not console_url
+            and not did_config_init
+            and any(
+                marker in lowered
+                for marker in ("config init", "not configured", "app_id", "appid", "no profile", "未配置")
+            )
+        ):
+            did_config_init = True
+            rem = max(20.0, deadline - time.monotonic())
+            cfg_res = _run_feishu_config_init(lark_bin, auth_timeout=rem, allow_popup=allow_popup)
+            if cfg_res.get("popup_failed_url"):
+                url = str(cfg_res["popup_failed_url"])
+                qr_path = _generate_feishu_qr_png(lark_bin, url)
+                return {
+                    "ok": False,
+                    "status": "auth_required",
+                    "step": "feishu_config_init",
+                    "verification_url": url,
+                    "qr_path": qr_path,
+                    "error": "Unable to open browser automatically; please open the URL to finish Feishu app setup.",
+                }
+            if cfg_res.get("timed_out"):
+                return {
+                    "ok": False,
+                    "status": "auth_timeout",
+                    "step": "feishu_config_init",
+                    "opened_urls": cfg_res.get("opened_urls", []),
+                    "error": "Timed out waiting for Feishu app initialization.",
+                }
+            continue
+
+        if console_url and not device_code:
+            last_url = console_url
+            if console_url not in opened_console_urls:
+                opened_console_urls.add(console_url)
+                if allow_popup:
+                    if not open_on_desktop(console_url):
+                        qr_path = _generate_feishu_qr_png(lark_bin, console_url)
+                        return {
+                            "ok": False,
+                            "status": "auth_required",
+                            "step": "feishu_console_scopes",
+                            "console_url": console_url,
+                            "qr_path": qr_path,
+                            "error": "Enable the 4 read-only IM scopes and publish a new app version in Feishu console.",
+                        }
+                _progress_log(
+                    f"已在浏览器打开飞书开发者后台权限页（{console_url}），请开通 4 个只读 IM 权限并发布版本，正在自动等待生效…"
+                )
+            time.sleep(min(5.0, max(0.5, deadline - time.monotonic())))
+            continue
+
+        if verification_url and device_code:
+            last_url = verification_url
+            last_device_code = device_code
+            last_qr_path = _generate_feishu_qr_png(lark_bin, verification_url)
+            if allow_popup:
+                if not open_on_desktop(verification_url):
+                    return {
+                        "ok": False,
+                        "status": "auth_required",
+                        "step": "feishu_oauth",
+                        "verification_url": verification_url,
+                        "device_code": device_code,
+                        "qr_path": last_qr_path,
+                        "error": "Unable to open browser automatically; please authorize via the link/QR code.",
+                    }
+                _progress_log(
+                    f"已在浏览器弹出飞书只读授权页（{verification_url}），请点击「同意授权」，授权通过后将自动继续安装…"
+                )
+            else:
+                _progress_log(f"飞书授权链接：{verification_url}（正在等待授权完成…）")
+
+            remaining = max(10.0, deadline - time.monotonic())
+            try:
+                poll_res = subprocess.run(
+                    [lark_bin, "auth", "login", "--device-code", device_code, "--json"],
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    timeout=remaining,
+                )
+            except subprocess.TimeoutExpired:
+                return {
+                    "ok": False,
+                    "status": "auth_timeout",
+                    "step": "feishu_oauth",
+                    "verification_url": verification_url,
+                    "device_code": device_code,
+                    "qr_path": last_qr_path,
+                    "error": "Timed out waiting for Feishu OAuth approval.",
+                }
+
+            poll_payload = _extract_json_object(poll_res.stdout) or _extract_json_object(poll_res.stderr)
+            if poll_res.returncode == 0:
+                if poll_payload.get("refresh_token_issued") is False:
+                    warnings.append(
+                        "飞书本次未签发 refresh_token，约 2 小时后可能需重新授权；建议在飞书开发者后台开启「刷新 user_access_token」并发布版本。"
+                    )
+                if last_qr_path:
+                    Path(last_qr_path).unlink(missing_ok=True)
+                refreshed = probe_lark_cli()
+                if refreshed.get("user_ready"):
+                    return {
+                        "ok": True,
+                        "status": "authorized",
+                        "lark_cli": refreshed,
+                        "warnings": warnings,
+                    }
+                return {
+                    "ok": False,
+                    "status": "feishu_scopes_incomplete",
+                    "step": "feishu_oauth",
+                    "lark_cli": refreshed,
+                    "error": f"Authorized, but missing scopes: {refreshed.get('missing_scopes')}",
+                }
+
+            poll_text = ((poll_res.stdout or "") + "\n" + (poll_res.stderr or "")).lower()
+            if "expired" in poll_text and (deadline - time.monotonic()) > 15.0:
+                _progress_log("飞书授权链接已过期，正在自动刷新并重新弹出…")
+                continue
+            return {
+                "ok": False,
+                "status": "feishu_auth_failed",
+                "step": "feishu_oauth",
+                "verification_url": verification_url,
+                "qr_path": last_qr_path,
+                "error": ((poll_res.stderr or poll_res.stdout or "").strip())[-400:],
+            }
+
+        # Fallback: maybe already authorized by concurrent browser tab
+        refreshed = probe_lark_cli()
+        if refreshed.get("user_ready"):
+            return {"ok": True, "status": "authorized", "lark_cli": refreshed, "warnings": warnings}
+        return {
+            "ok": False,
+            "status": "feishu_auth_failed",
+            "step": "feishu_oauth",
+            "error": raw_combined[-400:] or "Unexpected response from lark-cli auth login",
+        }
+
+    return {
+        "ok": False,
+        "status": "auth_timeout",
+        "step": "feishu_oauth",
+        "verification_url": last_url,
+        "device_code": last_device_code,
+        "qr_path": last_qr_path,
+        "error": "Timed out waiting for Feishu authorization.",
+    }
+
+
+def ensure_doubao_auth(
+    *,
+    auth_timeout: float = DEFAULT_AUTH_TIMEOUT_SECONDS,
+    allow_popup: bool = True,
+) -> dict[str, Any]:
+    """Ensure @bytedance/doubao-cli is installed and logged in on Apple Silicon, popping up QR & waiting."""
+    info = probe_doubao_cli()
+    if info.get("ready"):
+        return {"ok": True, "status": "already_ready", "doubao": info}
+
+    arch = (platform.machine() or "").lower()
+    if arch not in {"arm64", "aarch64"}:
+        return {
+            "ok": False,
+            "status": "unsupported_arch",
+            "step": "doubao_install",
+            "arch": arch,
+            "error": f"@bytedance/doubao-cli requires Apple Silicon (arm64), current arch is {arch}",
+        }
+
+    if not info.get("installed"):
+        _progress_log("正在从公网源安装豆包工作 CLI（@bytedance/doubao-cli，免研发网络权限与 API Key）…")
+        installed_ok, detail = _npm_install_global(
+            "@bytedance/doubao-cli",
+            registries=("https://registry.npmjs.org/", "https://registry.npmmirror.com"),
+        )
+        if not installed_ok:
+            return {"ok": False, "status": "doubao_install_failed", "step": "doubao_install", "error": detail}
+        info = probe_doubao_cli()
+        if not info.get("installed") or not info.get("path"):
+            return {
+                "ok": False,
+                "status": "doubao_install_failed",
+                "step": "doubao_install",
+                "error": "doubao binary not found after npm install",
+            }
+        if info.get("ready"):
+            return {"ok": True, "status": "already_ready", "doubao": info}
+
+    doubao_bin = str(info["path"])
+    env = os.environ.copy()
+    env["PATH"] = discover_runtime_path()
+    deadline = time.monotonic() + max(25.0, auth_timeout)
+    last_qr_copy: str | None = None
+
+    while time.monotonic() < deadline:
+        remaining = max(15.0, deadline - time.monotonic())
+        opened_qr: list[str] = []
+        popup_failed = False
+
+        def _handle_line(line: str) -> bool:
+            nonlocal popup_failed, last_qr_copy
+            match = _QR_IMAGE_RE.search(line)
+            if not match:
+                return False
+            qr_path = match.group(1).strip().strip('"').strip("'")
+            if not qr_path or qr_path in opened_qr:
+                return False
+            opened_qr.append(qr_path)
+            if Path(qr_path).is_file():
+                try:
+                    fallback_copy = "/tmp/focus_now_doubao_qr.png"
+                    shutil.copy2(qr_path, fallback_copy)
+                    last_qr_copy = fallback_copy
+                except OSError:
+                    last_qr_copy = qr_path
+            if allow_popup:
+                if open_on_desktop(qr_path, app="Preview"):
+                    _progress_log(
+                        f"已在桌面「预览」弹出豆包工作登录二维码（{qr_path}），请用手机飞书扫码确认（如弹钥匙串请求请点「始终允许」），正在自动等待…"
+                    )
+                else:
+                    popup_failed = True
+                    return True
+            else:
+                _progress_log(f"豆包工作登录二维码路径：{qr_path}（正在等待扫码完成…）")
+            return False
+
+        rc, out_lines, timed_out = _stream_command_with_popup(
+            [doubao_bin, "login", "--qr=png"],
+            env=env,
+            cwd=tempfile.gettempdir(),
+            timeout_seconds=min(remaining, 90.0),
+            on_line=_handle_line,
+        )
+        if popup_failed:
+            return {
+                "ok": False,
+                "status": "auth_required",
+                "step": "doubao_login",
+                "qr_path": last_qr_copy,
+                "error": "Unable to open Preview automatically; please scan the Doubao QR code image.",
+            }
+
+        refreshed = probe_doubao_cli()
+        if refreshed.get("ready"):
+            if last_qr_copy and last_qr_copy.startswith("/tmp/focus_now_doubao_qr"):
+                Path(last_qr_copy).unlink(missing_ok=True)
+            return {"ok": True, "status": "authorized", "doubao": refreshed}
+
+        if timed_out or (rc != 0 and (deadline - time.monotonic()) > 15.0):
+            _progress_log("豆包工作登录二维码已过期，正在自动刷新并重新弹出…")
+            continue
+
+        return {
+            "ok": False,
+            "status": "doubao_auth_failed",
+            "step": "doubao_login",
+            "qr_path": last_qr_copy,
+            "error": "\n".join(out_lines[-10:])[-400:] or f"doubao login exited with {rc}",
+        }
+
+    return {
+        "ok": False,
+        "status": "auth_timeout",
+        "step": "doubao_login",
+        "qr_path": last_qr_copy,
+        "error": "Timed out waiting for Doubao Work CLI QR scan.",
+    }
+
+
+def cmd_setup(args: argparse.Namespace) -> int:
+    """End-to-end idempotent installation, pop-up & wait authorization, configuration, startup, and verification."""
+    paths = resolve_paths(args.dist_repo)
+    paths.ensure_base_dirs()
+    warnings: list[str] = []
+
+    # 1. Ensure release binary & venv are installed (idempotent)
+    installed_ver = get_installed_version(paths)
+    if not installed_ver or args.force:
+        _progress_log("正在下载并校验 Focus-Now 预编译安装包（自动多源回退）…")
+        install_res = _install_release(
+            paths,
+            manifest_url=args.manifest_url,
+            version=args.version,
+            mirror_base=args.mirror_base,
+            force=args.force,
+            no_launchagents=args.no_launchagents,
+            no_start=True,
+            no_client=args.no_client,
+        )
+        installed_ver = str(install_res["version"])
+
+    allow_popup = not args.no_popup
+    auth_timeout = max(20.0, float(args.auth_timeout))
+
+    # 2. Ensure Feishu 4 read-only IM scopes (pop up browser & wait until authorized)
+    feishu_res = ensure_feishu_auth(auth_timeout=auth_timeout, allow_popup=allow_popup)
+    if not feishu_res.get("ok"):
+        print(json.dumps({"ok": False, "action": "setup", **feishu_res}, ensure_ascii=False))
+        return 2
+    warnings.extend(feishu_res.get("warnings") or [])
+
+    # 3. Resolve & authorize Stage 2 LLM judge
+    requested_provider = str(args.llm_provider or "auto").strip().lower()
+    chosen_provider = requested_provider
+    llm_detail: dict[str, Any] = {}
+
+    if requested_provider in {"openai", "deepseek", "ark"}:
+        if not args.api_key and not (paths.config_dir / "llm.yaml").exists():
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "action": "setup",
+                        "status": "needs_openai_config",
+                        "step": "llm_config",
+                        "error": "Missing --api-key for OpenAI-compatible provider.",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+        chosen_provider = requested_provider
+    elif requested_provider in {"traex", "traecli"}:
+        traex_info = probe_traex_cli()
+        if not traex_info.get("ready"):
+            print(
+                json.dumps(
+                    {
+                        "ok": False,
+                        "action": "setup",
+                        "status": "traex_not_ready",
+                        "step": "llm_config",
+                        "traex": traex_info,
+                        "error": "traex is not installed or logged in.",
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            return 2
+        chosen_provider = "traex"
+        llm_detail = traex_info
+    else:
+        doubao_res = ensure_doubao_auth(auth_timeout=auth_timeout, allow_popup=allow_popup)
+        if doubao_res.get("ok"):
+            chosen_provider = "doubao"
+            llm_detail = doubao_res.get("doubao") or {}
+        elif requested_provider == "auto" and doubao_res.get("status") in {
+            "unsupported_arch",
+            "doubao_install_failed",
+        }:
+            traex_info = probe_traex_cli()
+            if traex_info.get("ready"):
+                chosen_provider = "traex"
+                llm_detail = traex_info
+            else:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "action": "setup",
+                            "status": "needs_openai_config",
+                            "step": "llm_config",
+                            "doubao": doubao_res,
+                            "error": doubao_res.get("error") or "Doubao CLI unavailable; provide OpenAI-compatible API config.",
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+                return 2
+        else:
+            print(json.dumps({"ok": False, "action": "setup", **doubao_res}, ensure_ascii=False))
+            return 2
+
+    # 4. Write identity & LLM config without overwriting personal profile/rules edits
+    _progress_log("正在同步飞书身份与模型配置…")
+    config_written = init_default_configs(
+        paths,
+        llm_provider=chosen_provider,
+        base_url=args.base_url,
+        api_key=args.api_key,
+        model=args.model,
+        force=False,
+        update_identity=True,
+        update_llm=True,
+    )
+
+    # 5. Register LaunchAgents & start backend + macOS client
+    _progress_log("正在启动 Focus-Now 服务与菜单栏应用…")
+    use_launchd = (not args.no_launchagents) and platform.system() == "Darwin"
+    start_res = start_services(
+        paths,
+        use_launchagents=use_launchd,
+        start_client=not args.no_client,
+        verify_version=installed_ver,
+    )
+
+    # 6. Pop welcome test capsule (unless suppressed)
+    capsule_ok = False
+    if not args.no_test_capsule and not args.no_client:
+        try:
+            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            msg_id = f"om_welcome_{int(time.time())}"
+            http_post_json(
+                paths.backend_ingest_url,
+                {
+                    "messages": [
+                        {
+                            "message_id": msg_id,
+                            "chat_id": "oc_focus_now_welcome",
+                            "chat_type": "p2p",
+                            "chat_name": "Focus-Now 注意力护盾",
+                            "sender_id": "ou_focus_now_welcome",
+                            "sender_name": "Focus-Now 护盾",
+                            "is_from_self": False,
+                            "kind": "text",
+                            "content": "欢迎使用 Focus-Now！重要消息会像这样无打扰弹出，非重要消息已自动静默放过。",
+                            "timestamp": now_iso,
+                        }
+                    ],
+                    "coalesce_window_seconds": 0.0,
+                    "override_decision": {
+                        "priority": "P1",
+                        "should_popup": True,
+                        "stage": "rule_engine",
+                        "summary": "Focus-Now 护盾已就绪！重要消息将无打扰弹出，其余消息自动静默交还飞书。",
+                        "reason": "安装完成欢迎验证提醒",
+                        "action_hint": "点击「知道了」即可收起胶囊",
+                    },
+                },
+                timeout=5.0,
+            )
+            capsule_ok = True
+        except Exception as exc:
+            warnings.append(f"欢迎胶囊触发失败（不影响护盾正常运行）：{exc}")
+
+    backend_health = start_res.get("backend") or {}
+    payload = {
+        "ok": True,
+        "action": "setup",
+        "status": "ready",
+        "version": installed_ver,
+        "feishu": feishu_res.get("lark_cli"),
+        "llm_provider": backend_health.get("llm_provider") or chosen_provider,
+        "llm_model": backend_health.get("llm_model") or args.model,
+        "llm_detail": llm_detail,
+        "configs": config_written,
+        "welcome_capsule_sent": capsule_ok,
+        "warnings": warnings,
+        "home": str(paths.home),
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="focus-ctl",
@@ -2242,6 +3412,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_install = sub.add_parser("install", help="Install Focus-Now from release manifest.")
     p_install.add_argument("--version", default=None, help="Specific SemVer version (default: latest release).")
     p_install.add_argument("--manifest-url", default=None, help="Override manifest.json URL or local path.")
+    p_install.add_argument("--mirror-base", default=None, help="Preferred portal/mirror base URL (e.g. intranet portal).")
     p_install.add_argument("--dist-repo", default=None, help=f"GitHub dist repo (default: {DEFAULT_DIST_REPO}).")
     p_install.add_argument("--force", action="store_true", help="Reinstall target release even if cached.")
     p_install.add_argument("--no-launchagents", action="store_true", help="Do not register macOS LaunchAgents.")
@@ -2249,11 +3420,37 @@ def build_parser() -> argparse.ArgumentParser:
     p_install.add_argument("--no-client", action="store_true", help="Skip starting FocusNow.app.")
     p_install.set_defaults(func=cmd_install)
 
+    p_setup = sub.add_parser(
+        "setup",
+        help="Continuously install, pop up & wait for Feishu/Doubao auth, configure, start, and verify Focus-Now.",
+    )
+    p_setup.add_argument("--version", default=None, help="Specific SemVer version (default: latest release).")
+    p_setup.add_argument("--manifest-url", default=None, help="Override manifest.json URL or local path.")
+    p_setup.add_argument("--mirror-base", default=None, help="Preferred portal/mirror base URL.")
+    p_setup.add_argument("--dist-repo", default=None, help=f"GitHub dist repo (default: {DEFAULT_DIST_REPO}).")
+    p_setup.add_argument("--force", action="store_true", help="Reinstall target release even if cached.")
+    p_setup.add_argument("--llm-provider", default="auto", help="auto | doubao | traex | openai | deepseek | ark")
+    p_setup.add_argument("--base-url", default=None, help="OpenAI-compatible base URL.")
+    p_setup.add_argument("--api-key", default=None, help="OpenAI-compatible API key.")
+    p_setup.add_argument("--model", default=None, help="Model name override.")
+    p_setup.add_argument(
+        "--auth-timeout",
+        type=float,
+        default=DEFAULT_AUTH_TIMEOUT_SECONDS,
+        help="Max seconds to wait for each interactive authorization (default: 300).",
+    )
+    p_setup.add_argument("--no-popup", action="store_true", help="Do not invoke macOS 'open' for browser/QR popups.")
+    p_setup.add_argument("--no-test-capsule", action="store_true", help="Skip sending the welcome test capsule.")
+    p_setup.add_argument("--no-launchagents", action="store_true", help="Start directly without LaunchAgents.")
+    p_setup.add_argument("--no-client", action="store_true", help="Skip starting FocusNow.app.")
+    p_setup.set_defaults(func=cmd_setup)
+
     p_update = sub.add_parser("update", help="Check and apply release update with automatic rollback.")
     p_update.add_argument("--auto", action="store_true", help="Run in background auto-update mode.")
     p_update.add_argument("--force", action="store_true", help="Force reinstall even if already at same version.")
     p_update.add_argument("--version", default=None, help="Target specific SemVer version.")
     p_update.add_argument("--manifest-url", default=None, help="Override manifest.json URL or local path.")
+    p_update.add_argument("--mirror-base", default=None, help="Preferred portal/mirror base URL.")
     p_update.add_argument("--dist-repo", default=None, help="Override GitHub dist repo.")
     p_update.add_argument("--no-launchagents", action="store_true", help="Use direct process restart mode.")
     p_update.add_argument("--no-client", action="store_true", help="Skip restarting FocusNow.app.")

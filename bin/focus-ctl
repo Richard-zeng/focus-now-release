@@ -83,11 +83,17 @@ resolve_python() {
             return 0
         fi
     done
-    # 6. Auto-bootstrap standalone Python 3.12 via uv if available
+    # 6. Auto-bootstrap standalone Python 3.12 via uv if available (with China mirror fallback)
     if uv_bin="$(find_uv)"; then
         echo "[focus-ctl] Bootstrapping standalone Python 3.12 via uv..." >&2
-        "$uv_bin" python install 3.12 >&2
-        found_py="$("$uv_bin" python find 3.12 2>/dev/null || true)"
+        if ! "$uv_bin" python install 3.12 >&2; then
+            if [[ -z "${UV_PYTHON_INSTALL_MIRROR:-}" ]]; then
+                echo "[focus-ctl] Retrying standalone Python 3.12 via mirror..." >&2
+                UV_PYTHON_INSTALL_MIRROR="https://registry.npmmirror.com/-/binary/python-build-standalone" \
+                    "$uv_bin" python install 3.12 >&2 || true
+            fi
+        fi
+        found_py="$("$uv_bin" python find 3.12 2>/dev/null || "$uv_bin" python find '>=3.12' 2>/dev/null || true)"
         if [[ -n "$found_py" ]] && is_usable_python "$found_py"; then
             mkdir -p "$FOCUS_HOME/runtime"
             ln -sfn "$found_py" "$FOCUS_HOME/runtime/python" 2>/dev/null || true
