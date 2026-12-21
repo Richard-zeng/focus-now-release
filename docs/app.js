@@ -7,11 +7,11 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
 const fallbackMeta = {
-  version: "0.1.15",
+  version: "0.1.16",
   published_at: "2026-12-21T12:00:00Z",
   dist_repo: "Richard-zeng/focus-now-release",
   pages_url: "https://richard-zeng.github.io/focus-now-release/",
-  release_url: "https://github.com/Richard-zeng/focus-now-release/releases/tag/v0.1.15",
+  release_url: "https://github.com/Richard-zeng/focus-now-release/releases/tag/v0.1.16",
   assets: {},
 };
 
@@ -42,8 +42,6 @@ async function loadReleaseMeta() {
   const repoUrl = `https://github.com/${meta.dist_repo}`;
   const pagesUrl = String(meta.pages_url || fallbackMeta.pages_url).replace(/\/?$/, "/");
   const portalBase = resolvePortalBase(pagesUrl);
-  const mirrorNoSlash = portalBase.replace(/\/+$/, "");
-  const isCustomMirror = portalBase !== pagesUrl;
   const releaseUrl = meta.release_url || `${repoUrl}/releases/tag/v${version}`;
   const universal = meta.assets?.macos_app?.universal ||
     Object.values(meta.assets?.macos_app || {})[0];
@@ -65,13 +63,8 @@ async function loadReleaseMeta() {
   $$("[data-universal-link]").forEach((node) => { node.href = universalHref; });
   $$("[data-checksums-link]").forEach((node) => { node.href = checksumsHref; });
 
-  const terminalCommand = isCustomMirror
-    ? `curl -fsSL ${portalBase}install.sh | FOCUS_NOW_MIRROR_BASE=${mirrorNoSlash} bash`
-    : `curl -fsSL ${pagesUrl}install.sh | bash`;
-  const rawSkillUrl = `https://raw.githubusercontent.com/${meta.dist_repo}/main/skills/focus-now-setup/SKILL.md`;
-  const aiCommand = isCustomMirror
-    ? `请读取 ${portalBase}SKILL.md（备用源 ${pagesUrl}SKILL.md）并连续执行完 Focus-Now 的安装、配置与启动（下载源优先设置 FOCUS_NOW_MIRROR_BASE=${mirrorNoSlash}）。全程不要在中间步骤停下确认；如需飞书或豆包扫码/网页授权，请自动在桌面弹出授权页面或二维码并持续等待我完成授权，授权通过后自动继续直到体检 READY 并弹出欢迎胶囊。`
-    : `请读取 ${pagesUrl}SKILL.md（备用源 ${rawSkillUrl}）并连续执行完 Focus-Now 的安装、配置与启动。全程不要在中间步骤停下确认；如需飞书或豆包扫码/网页授权，请自动在桌面弹出授权页面或二维码并持续等待我完成授权，授权通过后自动继续直到体检 READY 并弹出欢迎胶囊。`;
+  const terminalCommand = `curl -fsSL ${portalBase}install.sh -o /tmp/focus-now-install.sh && bash /tmp/focus-now-install.sh`;
+  const aiCommand = `按 ${portalBase}SKILL.md 一口气在本机装好并启动 Focus-Now，中途遇到授权弹窗后直接等我完成并继续。`;
   $$("[data-terminal-command]").forEach((node) => { node.textContent = terminalCommand; });
   $$("[data-ai-command]").forEach((node) => { node.textContent = aiCommand; });
   $$("[data-pages-install-url]").forEach((node) => { node.textContent = `${portalBase}install.sh`; });

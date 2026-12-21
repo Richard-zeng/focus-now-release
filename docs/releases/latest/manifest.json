@@ -1,20 +1,20 @@
 {
   "schema_version": 1,
-  "version": "0.1.15",
-  "published_at": "2026-12-21T11:44:37Z",
+  "version": "0.1.16",
+  "published_at": "2026-12-21T11:59:29Z",
   "min_macos": "13.0",
-  "release_notes": "Focus-Now v0.1.15：新增四级多源镜像自动回退（内网 Goofy / GitHub Pages / Raw / Release）+ curl 与国内 PyPI/Python 镜像兜底，消除 GitHub Release manifest 读取卡点；新增 focus-ctl setup 连续引导命令，自动桌面弹出飞书/豆包授权窗口并持续等待完成，无需中途人工干预。",
+  "release_notes": "Focus-Now v0.1.16：收敛安装口令为 1 句自然语言，去掉环境变量与冗余指令；install.sh 收口本地运维 Skill 安装与连续授权引导，SKILL.md 改为单命令落盘执行（免 curl|bash 管道污染），内网镜像通过独立 mirror_docs 自动同源注入。",
   "assets": {
     "backend_wheel": {
-      "filename": "focus_now-0.1.15-py3-none-any.whl",
-      "url": "focus_now-0.1.15-py3-none-any.whl",
-      "sha256": "4189c69f0a1c494f8653a6472dd1d6fabc07112cca2264f1fc4c83ac535c3b1d"
+      "filename": "focus_now-0.1.16-py3-none-any.whl",
+      "url": "focus_now-0.1.16-py3-none-any.whl",
+      "sha256": "7137d466849e0aaf327ff73f4178a56e64166f7b4728e72890b569da2df0124c"
     },
     "macos_app": {
       "universal": {
-        "filename": "FocusNow-0.1.15-macos-universal.tar.gz",
-        "url": "FocusNow-0.1.15-macos-universal.tar.gz",
-        "sha256": "a1798b552e5b0f62d769e4cb919ec5238cfec82179809a0e2aaebbcd88a84dab"
+        "filename": "FocusNow-0.1.16-macos-universal.tar.gz",
+        "url": "FocusNow-0.1.16-macos-universal.tar.gz",
+        "sha256": "fe4262cfab7f9af80ef33fa019a24374da50c28ff7981b86d3291aa7c3850f49"
       }
     },
     "focus_ctl": {

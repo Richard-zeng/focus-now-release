@@ -16,7 +16,8 @@ dist_repo="${FOCUS_NOW_DIST_REPO:-Richard-zeng/focus-now-release}"
 focus_home="${FOCUS_NOW_HOME:-${HOME}/.focus-now}"
 requested_version="${FOCUS_NOW_VERSION:-}"
 manifest_url="${FOCUS_NOW_MANIFEST_URL:-}"
-mirror_base="${FOCUS_NOW_MIRROR_BASE:-}"
+default_mirror_base=""
+mirror_base="${FOCUS_NOW_MIRROR_BASE:-$default_mirror_base}"
 mirror_base="${mirror_base%/}"
 auth_timeout="${FOCUS_NOW_AUTH_TIMEOUT:-300}"
 bin_dir="${focus_home}/bin"
@@ -33,12 +34,13 @@ export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:${HOME}/.npm-global/bin:/opt/
 download_with_mirrors() {
   local rel_path="$1"
   local dest_path="$2"
+  local raw_rel_path="${3:-$1}"
   local tmp_file="${dest_path}.tmp.$$"
   local urls=()
   if [[ -n "$mirror_base" ]]; then
     urls+=("${mirror_base}/${rel_path}")
   fi
-  urls+=("${pages_base}/${rel_path}" "${raw_base}/${rel_path}")
+  urls+=("${pages_base}/${rel_path}" "${raw_base}/${raw_rel_path}")
 
   local url
   for url in "${urls[@]}"; do
@@ -50,6 +52,25 @@ download_with_mirrors() {
   rm -f "$tmp_file"
   echo "[Focus-Now] 无法从任何官方镜像源下载 ${rel_path}。" >&2
   return 1
+}
+
+install_local_skill() {
+  if [[ "${FOCUS_NOW_SKIP_LOCAL_SKILL:-}" == "1" ]]; then
+    return 0
+  fi
+  local skill_dir="${HOME}/.agents/skills/focus-now-setup"
+  local skill_file="${skill_dir}/SKILL.md"
+  mkdir -p "$skill_dir"
+  if ! download_with_mirrors "SKILL.md" "$skill_file" "skills/focus-now-setup/SKILL.md"; then
+    return 0
+  fi
+  local extra_root
+  for extra_root in "${HOME}/.codex/skills" "${HOME}/.claude/skills"; do
+    if [[ -d "$extra_root" ]]; then
+      mkdir -p "${extra_root}/focus-now-setup"
+      cp "$skill_file" "${extra_root}/focus-now-setup/SKILL.md"
+    fi
+  done
 }
 
 echo "[Focus-Now] 准备安装到 ${focus_home}"
@@ -111,7 +132,9 @@ if [[ "$lark_ready" == "true" && "$doubao_ready" == "true" ]]; then
     "$ctl_path" init-config --update-identity --llm-provider doubao --update-llm
   FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" start
   FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" test-capsule
-  echo "[Focus-Now] 安装完成。可运行：${ctl_path} doctor"
+  install_local_skill || true
+  FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" doctor
+  echo "[Focus-Now] 安装完成。"
   exit 0
 fi
 
@@ -121,7 +144,9 @@ if [[ "$lark_ready" == "true" && "$traex_ready" == "true" ]]; then
     "$ctl_path" init-config --update-identity --llm-provider traex --update-llm
   FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" start
   FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" test-capsule
-  echo "[Focus-Now] 安装完成。可运行：${ctl_path} doctor"
+  install_local_skill || true
+  FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" doctor
+  echo "[Focus-Now] 安装完成。"
   exit 0
 fi
 
@@ -132,13 +157,13 @@ if [[ -n "$mirror_base" ]]; then
 fi
 if FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" FOCUS_NOW_MIRROR_BASE="$mirror_base" \
   "$ctl_path" "${setup_args[@]}"; then
-  echo "[Focus-Now] 安装完成。可运行：${ctl_path} doctor"
+  install_local_skill || true
+  FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" doctor
+  echo "[Focus-Now] 安装完成。"
   exit 0
 fi
 
 echo
 echo "[Focus-Now] 程序已安装，仍有待补齐的授权或模型配置，可随时重跑："
 echo "  ${ctl_path} setup"
-echo
-echo "或把下面这句交给任意 AI 助手继续接管："
-echo "请读取 ${pages_base}/SKILL.md（备用源 ${raw_base}/skills/focus-now-setup/SKILL.md）并连续执行完 Focus-Now 的安装、配置与启动。"
+exit 2
