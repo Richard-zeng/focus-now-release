@@ -1,0 +1,8 @@
+# Stage 2 AI Judge 配置（本机豆包工作 CLI，免研发网络权限与 API Key）
+provider: "doubao"
+model: "Doubao 2.1 Turbo"
+cli_bin: "doubao"
+cli_reasoning_effort: "low"
+timeout_seconds: 30.0
+max_retries: 1
+structured_mode: "json_object"

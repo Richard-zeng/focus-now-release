@@ -1,43 +1,43 @@
 {
-  "version": "0.1.12",
-  "published_at": "2026-12-17T09:10:29Z",
+  "version": "0.1.13",
+  "published_at": "2026-12-21T03:58:53Z",
   "min_macos": "13.0",
-  "release_notes": "Focus-Now v0.1.12：品牌升级，启用全新 Logo（勿扰月亮 × 胶囊）。App 图标更新；菜单栏图标按专注模式切换：常规为描边月亮 + 胶囊，深度专注为实心月亮 + 胶囊，暂停时只显示月亮。",
+  "release_notes": "Focus-Now v0.1.13：新增全员免研发权限的豆包工作 CLI（@bytedance/doubao-cli）判定通道，采用常驻 ACP 连接（约 6–9s）、协议层工具调用拦截与独立沙箱异步清痕（侧边栏零残留）；focus-ctl 与安装 Skill 升级为 traex → doubao → openai 三级自动适配。",
   "dist_repo": "Richard-zeng/focus-now-release",
   "pages_url": "https://richard-zeng.github.io/focus-now-release/",
-  "release_url": "https://github.com/Richard-zeng/focus-now-release/releases/tag/v0.1.12",
+  "release_url": "https://github.com/Richard-zeng/focus-now-release/releases/tag/v0.1.13",
   "assets": {
     "backend_wheel": {
-      "filename": "focus_now-0.1.12-py3-none-any.whl",
-      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.12/focus_now-0.1.12-py3-none-any.whl",
-      "size_bytes": 176930,
-      "sha256": "94259b95df8891c7a6915a22e98f0e095cf3f74323627f4ffbea6b44ead5e20d"
+      "filename": "focus_now-0.1.13-py3-none-any.whl",
+      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.13/focus_now-0.1.13-py3-none-any.whl",
+      "size_bytes": 183694,
+      "sha256": "a260de1605f118154ac1aa778e57ed69bfc5676ba04bebe18b2d79eee88804e2"
     },
     "macos_app": {
       "universal": {
-        "filename": "FocusNow-0.1.12-macos-universal.tar.gz",
-        "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.12/FocusNow-0.1.12-macos-universal.tar.gz",
-        "size_bytes": 956359,
-        "sha256": "04764a197b7d4d2295283e453b62d72888c4cc122ce9b17ee1464ed72d1a49db"
+        "filename": "FocusNow-0.1.13-macos-universal.tar.gz",
+        "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.13/FocusNow-0.1.13-macos-universal.tar.gz",
+        "size_bytes": 956370,
+        "sha256": "ef11e69dc8d5ff62cf769130fa38d418825abc114b66d40f740c5cf451438f9b"
       }
     },
     "focus_ctl": {
       "filename": "focus_ctl.py",
-      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.12/focus_ctl.py",
-      "size_bytes": 85713,
-      "sha256": "2c621d29f7e186253f9ed9e43f047145ccffa1aba9c618b8018eb634770e6c2b"
+      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.13/focus_ctl.py",
+      "size_bytes": 88585,
+      "sha256": "d31bf9118e960a260275968f95875d658e024c978f156f7c917be22726787310"
     },
     "manifest": {
       "filename": "manifest.json",
-      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.12/manifest.json",
-      "size_bytes": 1272,
-      "sha256": "48f221a51d8bcaac2c33e8d5cd4a6fcb53a327121dd016f6e67a42f34bfe70ac"
+      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.13/manifest.json",
+      "size_bytes": 1348,
+      "sha256": "d893dec72e7b35de61b022f0fb926c43d9b0198e017a1688fee664ed9bbf8197"
     },
     "checksums": {
       "filename": "SHA256SUMS.txt",
-      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.12/SHA256SUMS.txt",
+      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.13/SHA256SUMS.txt",
       "size_bytes": 364,
-      "sha256": "86839e9ebc8f72681663c1c707abb216959683a5a8730b83b11da6a50e0a1c26"
+      "sha256": "6e6d0512ea92c2bfd75ec164708aeb541ddb0227c70b7c7d4af76ed56f906595"
     }
   }
 }

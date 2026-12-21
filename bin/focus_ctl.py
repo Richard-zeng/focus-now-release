@@ -526,7 +526,7 @@ def discover_runtime_path(*, resolved_lark_cli: str | None = None) -> str:
     if lark_bin:
         add_dir(Path(lark_bin).parent, allow_temp_dir=True)
 
-    for tool in ("uv", "node", "npm", "traex", "traecli"):
+    for tool in ("uv", "node", "npm", "traex", "traecli", "doubao"):
         located = shutil.which(tool)
         if located and not _is_ephemeral_sandbox_dir(located):
             add_dir(Path(located).parent)
@@ -1456,6 +1456,59 @@ def probe_traex_cli() -> dict[str, Any]:
         }
 
 
+def probe_doubao_cli() -> dict[str, Any]:
+    extra_bins: list[str] = [
+        "~/.npm-global/bin/doubao",
+        "~/.local/bin/doubao",
+        "/opt/homebrew/bin/doubao",
+        "/usr/local/bin/doubao",
+    ]
+    nvm_root = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_root.is_dir():
+        for node_bin in sorted(nvm_root.glob("*/bin/doubao"), reverse=True)[:2]:
+            extra_bins.append(str(node_bin))
+
+    doubao_bin = find_executable("doubao", tuple(extra_bins))
+    if not doubao_bin:
+        return {
+            "installed": False,
+            "ready": False,
+            "path": None,
+            "status": "not_installed",
+        }
+    try:
+        res = subprocess.run(
+            [doubao_bin, "auth", "status", "--verify"],
+            cwd=tempfile.gettempdir(),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        raw_out = (res.stdout or res.stderr or "").strip()
+        lowered = raw_out.lower()
+        ready = (
+            res.returncode == 0
+            and "login_required" not in lowered
+            and "auth_unavailable" not in lowered
+            and "未登录" not in raw_out
+            and "not logged in" not in lowered
+        )
+        first_line = raw_out.splitlines()[0].strip() if raw_out else ""
+        return {
+            "installed": True,
+            "ready": ready,
+            "path": doubao_bin,
+            "status": "logged_in" if ready else (first_line or "not_logged_in"),
+        }
+    except Exception as exc:
+        return {
+            "installed": True,
+            "ready": False,
+            "path": doubao_bin,
+            "status": f"probe_error: {exc}",
+        }
+
+
 def init_default_configs(
     paths: RuntimePaths,
     *,
@@ -1568,7 +1621,13 @@ def init_default_configs(
         chosen_provider = llm_provider.strip().lower()
         if chosen_provider == "auto":
             traex_probe = probe_traex_cli()
-            chosen_provider = "traex" if (traex_probe["installed"] and traex_probe.get("ready")) else "deepseek"
+            if traex_probe["installed"] and traex_probe.get("ready"):
+                chosen_provider = "traex"
+            else:
+                doubao_probe = probe_doubao_cli()
+                chosen_provider = (
+                    "doubao" if (doubao_probe["installed"] and doubao_probe.get("ready")) else "deepseek"
+                )
 
         if chosen_provider in {"traex", "traecli"}:
             llm_yaml = "\n".join(
@@ -1582,6 +1641,20 @@ def init_default_configs(
                     "timeout_seconds: 30.0",
                     "max_retries: 1",
                     'structured_mode: "json_schema"',
+                    "",
+                ]
+            )
+        elif chosen_provider in {"doubao", "doubao-cli", "doubao_cli"}:
+            llm_yaml = "\n".join(
+                [
+                    "# Stage 2 AI Judge 配置（本机豆包工作 CLI，免研发网络权限与 API Key）",
+                    'provider: "doubao"',
+                    f"model: {json.dumps(model or 'Doubao 2.1 Turbo', ensure_ascii=False)}",
+                    'cli_bin: "doubao"',
+                    'cli_reasoning_effort: "low"',
+                    "timeout_seconds: 30.0",
+                    "max_retries: 1",
+                    'structured_mode: "json_object"',
                     "",
                 ]
             )
@@ -1977,6 +2050,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     lark_info = probe_lark_cli()
     traex_info = probe_traex_cli()
+    doubao_info = probe_doubao_cli()
     config_files = {
         name: (paths.config_dir / name).exists()
         for name in ("profile.yaml", "rules.yaml", "focus_state.yaml", "llm.yaml", "updater.yaml")
@@ -2005,6 +2079,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         "uv": {"installed": bool(uv_path), "path": uv_path},
         "lark_cli": lark_info,
         "traex": traex_info,
+        "doubao": doubao_info,
         "configs": config_files,
         "updater": load_updater_config(paths),
         "updater_state": read_updater_state(paths),
@@ -2027,6 +2102,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(
             f"  traex:       {'READY' if traex_info.get('ready') else ('NEEDS_LOGIN' if traex_info['installed'] else 'not installed')} "
             f"({traex_info['path'] or '-'})"
+        )
+        print(
+            f"  doubao:      {'READY' if doubao_info.get('ready') else ('NEEDS_LOGIN' if doubao_info['installed'] else 'not installed')} "
+            f"({doubao_info['path'] or '-'})"
         )
         print(f"  Backend:     {'OK v' + str(backend_health.get('version')) if backend_health else 'OFFLINE'}")
         print(f"  macOS App:   {'OK v' + str(client_health.get('app_version')) if client_health else 'OFFLINE'}")
@@ -2213,7 +2292,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init-config", help="Initialize neutral default YAML configs without overwriting.")
     p_init.add_argument("--user-name", default=None, help="User display name (auto-detected from lark-cli if omitted).")
     p_init.add_argument("--open-id", default=None, help="Feishu open_id (auto-detected from lark-cli if omitted).")
-    p_init.add_argument("--llm-provider", default="auto", help="auto | traex | deepseek | openai | ark")
+    p_init.add_argument("--llm-provider", default="auto", help="auto | traex | doubao | deepseek | openai | ark")
     p_init.add_argument("--base-url", default=None, help="OpenAI-compatible base URL.")
     p_init.add_argument("--api-key", default=None, help="OpenAI-compatible API key.")
     p_init.add_argument("--model", default=None, help="Model name override.")

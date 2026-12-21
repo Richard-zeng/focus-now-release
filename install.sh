@@ -65,11 +65,22 @@ json_bool() {
 
 lark_ready="$(json_bool lark_cli.user_ready)"
 traex_ready="$(json_bool traex.ready)"
+doubao_ready="$(json_bool doubao.ready)"
 
 if [[ "$lark_ready" == "true" && "$traex_ready" == "true" ]]; then
   echo "[Focus-Now] 飞书只读授权与 traex 均已就绪，自动完成配置并启动…"
   FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" \
     "$ctl_path" init-config --update-identity --llm-provider traex --update-llm
+  FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" start
+  FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" test-capsule
+  echo "[Focus-Now] 安装完成。可运行：${ctl_path} doctor"
+  exit 0
+fi
+
+if [[ "$lark_ready" == "true" && "$doubao_ready" == "true" ]]; then
+  echo "[Focus-Now] 飞书只读授权与豆包 CLI 均已就绪，自动完成配置并启动…"
+  FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" \
+    "$ctl_path" init-config --update-identity --llm-provider doubao --update-llm
   FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" start
   FOCUS_NOW_HOME="$focus_home" FOCUS_NOW_DIST_REPO="$dist_repo" "$ctl_path" test-capsule
   echo "[Focus-Now] 安装完成。可运行：${ctl_path} doctor"
@@ -82,12 +93,15 @@ if [[ "$lark_ready" != "true" ]]; then
   echo "  - 飞书只读授权未就绪：需要 4 个只读 IM Scope。"
   echo "    体检命令：${ctl_path} doctor --json"
 fi
-if [[ "$traex_ready" != "true" ]]; then
-  echo "  - traex 未安装或未登录：请先执行 traex login，再重新体检。"
+if [[ "$traex_ready" != "true" && "$doubao_ready" != "true" ]]; then
+  echo "  - 判定模型未就绪（任选其一，均免手动填 API Key）："
+  echo "    1) 豆包 CLI（推荐全员，macOS Apple Silicon 免研发网络权限）："
+  echo "       npm install -g '@bytedance/doubao-cli' --registry=https://registry.npmjs.org/ && doubao login"
+  echo "    2) traex（具备研发网络权限时可用）：traex login"
 fi
 echo
 echo "就绪后执行："
-echo "  ${ctl_path} init-config --update-identity --llm-provider traex --update-llm"
+echo "  ${ctl_path} init-config --update-identity --llm-provider auto --update-llm"
 echo "  ${ctl_path} start"
 echo "  ${ctl_path} test-capsule"
 echo
