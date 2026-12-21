@@ -1,6 +1,6 @@
 {
   "version": "0.1.15",
-  "published_at": "2026-12-21T11:42:34Z",
+  "published_at": "2026-12-21T11:44:37Z",
   "min_macos": "13.0",
   "release_notes": "Focus-Now v0.1.15：新增四级多源镜像自动回退（内网 Goofy / GitHub Pages / Raw / Release）+ curl 与国内 PyPI/Python 镜像兜底，消除 GitHub Release manifest 读取卡点；新增 focus-ctl setup 连续引导命令，自动桌面弹出飞书/豆包授权窗口并持续等待完成，无需中途人工干预。",
   "dist_repo": "Richard-zeng/focus-now-release",
@@ -18,8 +18,8 @@
       "universal": {
         "filename": "FocusNow-0.1.15-macos-universal.tar.gz",
         "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.15/FocusNow-0.1.15-macos-universal.tar.gz",
-        "size_bytes": 956367,
-        "sha256": "31ad2710e4664d2f749a0cdd22f5846c43aa85200a0b85533532229ca131cc41"
+        "size_bytes": 956377,
+        "sha256": "a1798b552e5b0f62d769e4cb919ec5238cfec82179809a0e2aaebbcd88a84dab"
       }
     },
     "focus_ctl": {
@@ -32,13 +32,13 @@
       "filename": "manifest.json",
       "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.15/manifest.json",
       "size_bytes": 1365,
-      "sha256": "0a3b7d1e0a92a4fe73848b340a4542bca3b43b0e975b9c1437cae68978218e4d"
+      "sha256": "83b1dc7000c91b8d5ad0e5e1f8c2e16aa4edbe54f19b4c29bc2895d589058556"
     },
     "checksums": {
       "filename": "SHA256SUMS.txt",
       "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.15/SHA256SUMS.txt",
       "size_bytes": 364,
-      "sha256": "2cd9f51a75d09cf564048d298d487035f51b3bf8c721f7ff8de9aff9cd1aa9e6"
+      "sha256": "b51f2d7bda787522446567eeddfc259bc46fe5a952666d9cb0e5477717838091"
     }
   }
 }

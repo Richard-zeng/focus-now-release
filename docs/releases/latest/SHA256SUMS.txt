@@ -1,4 +1,4 @@
 4189c69f0a1c494f8653a6472dd1d6fabc07112cca2264f1fc4c83ac535c3b1d  focus_now-0.1.15-py3-none-any.whl
-31ad2710e4664d2f749a0cdd22f5846c43aa85200a0b85533532229ca131cc41  FocusNow-0.1.15-macos-universal.tar.gz
+a1798b552e5b0f62d769e4cb919ec5238cfec82179809a0e2aaebbcd88a84dab  FocusNow-0.1.15-macos-universal.tar.gz
 a2eade1954d49aaf08e26d636d3ce51c0547e728df42b3fa18caa888f3266944  focus_ctl.py
-0a3b7d1e0a92a4fe73848b340a4542bca3b43b0e975b9c1437cae68978218e4d  manifest.json
+83b1dc7000c91b8d5ad0e5e1f8c2e16aa4edbe54f19b4c29bc2895d589058556  manifest.json
