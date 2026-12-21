@@ -47,7 +47,7 @@ description: Install, configure, troubleshoot, customize, update, or uninstall F
 ```bash
 ~/.focus-now/bin/focus-ctl doctor --json
 ```
-重点查看返回 JSON 中的 `lark_cli`、`traex` 与 `doubao` 字段，按需走第 3 步与第 4 步（已就绪的环节直接跳过）。
+重点查看返回 JSON 中的 `lark_cli` 与 `doubao` 字段，按需走第 3 步与第 4 步（已就绪的环节直接跳过）。
 
 ### 第 3 步：飞书只读授权（`lark-cli`）
 
@@ -83,23 +83,18 @@ Focus-Now 需要以下 4 个最小只读 IM Scope：
      若输出提示 `refresh_token_issued: false`，友好提醒用户在开发者后台安全设置页开启「刷新 user_access_token」并发布版本，否则约 2 小时需重登；若报错 `missing_scopes` 且带 `console_url`，同样为 `console_url` 生成二维码请用户开通权限并发布版本后重跑本步。
   5. 删除临时二维码文件 `rm -f ./focus_now_feishu_qr.png`。
 
-### 第 4 步：Stage 2 判定大模型配置（三级自动适配：已就绪 `traex` / `doubao` → 免研发权限豆包 CLI → 自定义 API）
+### 第 4 步：Stage 2 判定大模型配置（默认使用豆包工作 CLI，免研发权限与 API Key）
 
-**直接读取第 2 步 `doctor --json` 中的 `traex` 与 `doubao` 字段即可，不要自己搜索文件系统或遍历主目录寻找配置文件**：
+**直接读取第 2 步 `doctor --json` 中的 `doubao` 字段即可，不要主动探测或优先复用 `traex`，也不要自己搜索文件系统或遍历主目录寻找配置文件**：
 
-1. **若 `traex.ready == true`**（本机已安装并登录 `traex`）：
-   - 直接复用 `traex`（免 API Key、零费用）：
-     ```bash
-     ~/.focus-now/bin/focus-ctl init-config --llm-provider traex --update-llm
-     ```
-2. **否则若 `doubao.ready == true`**（本机已安装并登录豆包工作 CLI）：
-   - 直接复用 `doubao`（免 API Key、自动后台清理临时会话、不刷屏侧边栏）：
+1. **若 `doubao.ready == true`**（本机已安装并登录豆包工作 CLI）：
+   - 直接配置 `doubao`（免研发权限、免 API Key、常驻 ACP 低延迟、后台自动清理临时会话不刷屏侧边栏）：
      ```bash
      ~/.focus-now/bin/focus-ctl init-config --llm-provider doubao --update-llm
      ```
-3. **否则（两者均未就绪）**：优先引导免研发权限的 **豆包工作 CLI**（Apple Silicon Mac 适用，Intel Mac 跳过此项改走选项 B 或 C）：
-   - **选项 A（全员推荐，免研发网络权限、免 API Key）——安装并登录豆包工作 CLI**：
-     1. 确认架构为 `arm64`（`uname -m`）且存在 `npm`，从公网源安装（不依赖内网研发权限）：
+2. **否则（`doubao.ready == false`）**：
+   - **选项 A（全员默认推荐，Apple Silicon Mac 免研发网络权限、免 API Key）——安装并登录豆包工作 CLI**：
+     1. 确认架构为 `arm64`（`uname -m`）且存在 `npm`。若 `doubao.installed == false`，从公网源安装（不依赖内网研发权限）：
         ```bash
         npm install -g '@bytedance/doubao-cli' --registry=https://registry.npmjs.org/
         ```
@@ -108,8 +103,7 @@ Focus-Now 需要以下 4 个最小只读 IM Scope：
         ```bash
         ~/.focus-now/bin/focus-ctl init-config --llm-provider doubao --update-llm
         ```
-   - **选项 B（已具备研发网络权限时可用 `traex`）**：若用户已装 `traex` 或有研发网络权限，可引导执行 `traex login` 并执行 `--llm-provider traex --update-llm`。**注意**：如果安装 `traex` 遇到 `403` 网络权限受限，说明对方没有研发网络权限，**切勿误导用户联系 IT 服务台开通**，直接改走上面的「选项 A（豆包工作 CLI）」即可。
-   - **选项 C（兜底：自定义 OpenAI 兼容 API）**：请用户提供 `base_url`（如 `https://api.deepseek.com/v1` 或合规模型网关）、`model` 和 `api_key`，执行：
+   - **选项 B（兜底：Intel Mac 或用户明确指定自带接口）——自定义 OpenAI 兼容 API**：请用户提供 `base_url`（如 `https://api.deepseek.com/v1` 或合规模型网关）、`model` 和 `api_key`，执行：
      ```bash
      ~/.focus-now/bin/focus-ctl init-config \
        --llm-provider openai \
@@ -119,6 +113,7 @@ Focus-Now 需要以下 4 个最小只读 IM Scope：
        --update-llm
      ```
      （切勿在回复中回显 `API_KEY`）。
+   - *说明*：仅当用户本人明确要求切换至 `traex` 时才配置 `--llm-provider traex --update-llm`；若安装 `traex` 遇到 `403` 网络权限受限，属于缺少研发网络权限，**切勿引导用户联系 IT 服务台**，直接改走上面的选项 A（豆包工作 CLI）即可。
 
 ### 第 5 步：写入通用默认画像、开机自启与首弹体验
 

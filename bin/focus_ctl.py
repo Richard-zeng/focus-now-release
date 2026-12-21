@@ -1620,13 +1620,13 @@ def init_default_configs(
     if force or update_llm or not llm_path.exists():
         chosen_provider = llm_provider.strip().lower()
         if chosen_provider == "auto":
-            traex_probe = probe_traex_cli()
-            if traex_probe["installed"] and traex_probe.get("ready"):
-                chosen_provider = "traex"
+            doubao_probe = probe_doubao_cli()
+            if doubao_probe["installed"] and doubao_probe.get("ready"):
+                chosen_provider = "doubao"
             else:
-                doubao_probe = probe_doubao_cli()
+                traex_probe = probe_traex_cli()
                 chosen_provider = (
-                    "doubao" if (doubao_probe["installed"] and doubao_probe.get("ready")) else "deepseek"
+                    "traex" if (traex_probe["installed"] and traex_probe.get("ready")) else "deepseek"
                 )
 
         if chosen_provider in {"traex", "traecli"}:
@@ -2292,7 +2292,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init = sub.add_parser("init-config", help="Initialize neutral default YAML configs without overwriting.")
     p_init.add_argument("--user-name", default=None, help="User display name (auto-detected from lark-cli if omitted).")
     p_init.add_argument("--open-id", default=None, help="Feishu open_id (auto-detected from lark-cli if omitted).")
-    p_init.add_argument("--llm-provider", default="auto", help="auto | traex | doubao | deepseek | openai | ark")
+    p_init.add_argument("--llm-provider", default="auto", help="auto | doubao | traex | deepseek | openai | ark")
     p_init.add_argument("--base-url", default=None, help="OpenAI-compatible base URL.")
     p_init.add_argument("--api-key", default=None, help="OpenAI-compatible API key.")
     p_init.add_argument("--model", default=None, help="Model name override.")
