@@ -1,26 +1,97 @@
 {
-  "schema_version": 1,
-  "version": "0.1.16",
-  "published_at": "2026-12-21T11:59:29Z",
+  "schema_version": 2,
+  "version": "0.1.19",
+  "published_at": "2026-12-23T06:16:18Z",
   "min_macos": "13.0",
-  "release_notes": "Focus-Now v0.1.16：收敛安装口令为 1 句自然语言，去掉环境变量与冗余指令；install.sh 收口本地运维 Skill 安装与连续授权引导，SKILL.md 改为单命令落盘执行（免 curl|bash 管道污染），内网镜像通过独立 mirror_docs 自动同源注入。",
+  "release_notes": "Focus-Now v0.1.19：新增独立离线运行环境与连续弹窗引导安装（免预装开发工具、可断点续跑），完善安装校验、模型实测与 12 小时自动更新可靠性；收紧群聊未点名裁判规则，减少未点名普通提问误弹。",
   "assets": {
+    "runtime": {
+      "arm64": {
+        "wheels": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/wheelhouse.tar.gz",
+          "sha256": "35b6ecb7e8717f7cc8aa64e2d88a738bd986508cdad931d985eeef473a789924",
+          "entry": "wheels"
+        },
+        "python": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/cpython-3.12.16-20261026-aarch64-apple-darwin-install_only_stripped.tar.gz",
+          "sha256": "353d5f1b4fd2715e7053f12f068435d5bbad16b91e057006b5d01e0925709a7e",
+          "entry": "python/bin/python3.12"
+        },
+        "uv": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/uv-aarch64-apple-darwin.tar.gz",
+          "sha256": "81b811b57e4624df7ed3aac148e0359100d9962f3d9dce00aec533dc2e086731",
+          "entry": "uv-aarch64-apple-darwin/uv"
+        },
+        "lark": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/lark-cli-1.0.100-darwin-arm64.tar.gz",
+          "sha256": "d068a27f608335016a8a7fb1b3cd1fccfb96bda92075a027e2bf1c4c23134e30",
+          "entry": "lark-cli"
+        },
+        "node": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/node-v22.22.0-darwin-arm64.tar.xz",
+          "sha256": "65c632ca526bb1189c3dded730342936f05eb5d2339b457cd9d26289ea6df8ec",
+          "entry": "node-v22.22.0-darwin-arm64/bin/node"
+        },
+        "doubao": {
+          "url": "https://lf-flow-web-cdn.doubao.com/obj/flow-doubao/doubao_cli/2.41.1/doubao-cli-2.41.1-darwin-arm64-signed-signed.tar.gz",
+          "sha256": "7f6b9a51be94ab88340c96d124eb11a9013ef2fd02f0fc857232a14e02391dcf",
+          "entry": "doubao-cli-2.41.1-darwin-arm64/doubao"
+        }
+      },
+      "x86_64": {
+        "wheels": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/wheelhouse.tar.gz",
+          "sha256": "35b6ecb7e8717f7cc8aa64e2d88a738bd986508cdad931d985eeef473a789924",
+          "entry": "wheels"
+        },
+        "python": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/cpython-3.12.16-20261026-x86_64-apple-darwin-install_only_stripped.tar.gz",
+          "sha256": "37c38fda76fec1fbf310adcbafb7f0d96af13b5511bf8ea954c3aa8eec185734",
+          "entry": "python/bin/python3.12"
+        },
+        "uv": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/uv-x86_64-apple-darwin.tar.gz",
+          "sha256": "20c47e4c1f630b8abaff8c291fa9b9aa300fef92c4fbff95adf198b55287cda7",
+          "entry": "uv-x86_64-apple-darwin/uv"
+        },
+        "lark": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/lark-cli-1.0.100-darwin-amd64.tar.gz",
+          "sha256": "7f5d442e5da3ae62b03a5b552880b651637b16b2eed91b588afaca6d72a6643a",
+          "entry": "lark-cli"
+        },
+        "node": {
+          "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/node-v22.22.0-darwin-x64.tar.xz",
+          "sha256": "9f6f614f90dec2e5b1db53478803b494506a7355868008a424812bd482c2c672",
+          "entry": "node-v22.22.0-darwin-x64/bin/node"
+        }
+      }
+    },
+    "shim": {
+      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/focus-ctl",
+      "filename": "focus-ctl",
+      "sha256": "aede59166faff567353256d8de2b89da2eb478d8222b18a32fcc23b6ec6d29b2"
+    },
+    "skill": {
+      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/SKILL.md",
+      "filename": "SKILL.md",
+      "sha256": "6a9a24c6e12b926b86df723ca14f45701f546ddd6cf5eb45355de9f30356bed2"
+    },
     "backend_wheel": {
-      "filename": "focus_now-0.1.16-py3-none-any.whl",
-      "url": "focus_now-0.1.16-py3-none-any.whl",
-      "sha256": "7137d466849e0aaf327ff73f4178a56e64166f7b4728e72890b569da2df0124c"
+      "filename": "focus_now-0.1.19-py3-none-any.whl",
+      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/focus_now-0.1.19-py3-none-any.whl",
+      "sha256": "3b1e4b12e97b83b07559123eee284affdf5be3a4bcd77ee10bbd2382401d4433"
     },
     "macos_app": {
       "universal": {
-        "filename": "FocusNow-0.1.16-macos-universal.tar.gz",
-        "url": "FocusNow-0.1.16-macos-universal.tar.gz",
-        "sha256": "fe4262cfab7f9af80ef33fa019a24374da50c28ff7981b86d3291aa7c3850f49"
+        "filename": "FocusNow-0.1.19-macos-universal.tar.gz",
+        "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/FocusNow-0.1.19-macos-universal.tar.gz",
+        "sha256": "50a84c227260af11e2a0888a5fc905ba9b65f2fdc1eadbb9e10362b80f5c616d"
       }
     },
     "focus_ctl": {
       "filename": "focus_ctl.py",
-      "url": "focus_ctl.py",
-      "sha256": "a2eade1954d49aaf08e26d636d3ce51c0547e728df42b3fa18caa888f3266944"
+      "url": "https://github.com/Richard-zeng/focus-now-release/releases/download/v0.1.19/focus_ctl.py",
+      "sha256": "2f8b190bfdae4928dae4d17485e7e831c56537d4aae395e7b494c2e763884dae"
     }
   }
 }

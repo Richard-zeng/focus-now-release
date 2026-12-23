@@ -12,13 +12,13 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import fcntl
+import getpass
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import plistlib
-import queue
 import re
 import shutil
 import signal
@@ -33,8 +33,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CTL_VERSION = "1.1.0"
-DEFAULT_DIST_REPO = "Richard-zeng/focus-now-release"
+CTL_VERSION = "1.3.0"
+DEFAULT_PORTAL_BASE = "https://richard-zeng.github.io/focus-now-release"
 DEFAULT_UPDATE_INTERVAL_SECONDS = 43200  # 12 hours
 DEFAULT_KEEP_RELEASES = 2
 DEFAULT_BACKEND_HOST = "127.0.0.1"
@@ -42,12 +42,6 @@ DEFAULT_BACKEND_PORT = 8765
 DEFAULT_CLIENT_PORT = 47891
 DEFAULT_HEALTH_TIMEOUT = 25.0
 DEFAULT_AUTH_TIMEOUT_SECONDS = 300.0
-DEFAULT_PYTHON_INSTALL_MIRROR = "https://registry.npmmirror.com/-/binary/python-build-standalone"
-FALLBACK_PYPI_INDEXES: tuple[str, ...] = (
-    "https://pypi.tuna.tsinghua.edu.cn/simple",
-    "https://mirrors.aliyun.com/pypi/simple/",
-)
-
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 REQUIRED_FEISHU_IM_SCOPES: tuple[str, ...] = (
@@ -81,7 +75,7 @@ class RuntimePaths:
     backend_host: str
     backend_port: int
     client_port: int
-    dist_repo: str
+    portal_base: str = DEFAULT_PORTAL_BASE
 
     @property
     def config_dir(self) -> Path:
@@ -155,7 +149,7 @@ class RuntimePaths:
             path.mkdir(parents=True, exist_ok=True)
 
 
-def resolve_paths(dist_repo_override: str | None = None) -> RuntimePaths:
+def resolve_paths(portal_base_override: str | None = None) -> RuntimePaths:
     home = Path(os.getenv("FOCUS_NOW_HOME", str(Path.home() / ".focus-now"))).expanduser().resolve()
     launchagents_dir = (
         Path(
@@ -170,10 +164,11 @@ def resolve_paths(dist_repo_override: str | None = None) -> RuntimePaths:
     backend_host = os.getenv("FOCUS_NOW_BACKEND_HOST", DEFAULT_BACKEND_HOST).strip() or DEFAULT_BACKEND_HOST
     backend_port = int(os.getenv("FOCUS_NOW_BACKEND_PORT", str(DEFAULT_BACKEND_PORT)))
     client_port = int(os.getenv("FOCUS_NOW_CLIENT_PORT", str(DEFAULT_CLIENT_PORT)))
-    dist_repo = (
-        (dist_repo_override or "").strip()
-        or os.getenv("FOCUS_NOW_DIST_REPO", "").strip()
-        or DEFAULT_DIST_REPO
+    portal_base = (
+        normalize_mirror_base(portal_base_override)
+        or normalize_mirror_base(os.getenv("FOCUS_NOW_PORTAL_BASE"))
+        or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
+        or DEFAULT_PORTAL_BASE
     )
     return RuntimePaths(
         home=home,
@@ -181,7 +176,7 @@ def resolve_paths(dist_repo_override: str | None = None) -> RuntimePaths:
         backend_host=backend_host,
         backend_port=backend_port,
         client_port=client_port,
-        dist_repo=dist_repo,
+        portal_base=portal_base,
     )
 
 
@@ -253,29 +248,18 @@ def normalize_mirror_base(raw: str | None) -> str | None:
     return cleaned
 
 
-def pages_base_for_repo(dist_repo: str) -> str:
-    parts = dist_repo.strip().strip("/").split("/")
-    if len(parts) != 2 or not all(parts):
-        return ""
-    owner, repo = parts
-    return f"https://{owner.lower()}.github.io/{repo}"
-
-
-def raw_base_for_repo(dist_repo: str) -> str:
-    parts = dist_repo.strip().strip("/").split("/")
-    if len(parts) != 2 or not all(parts):
-        return ""
-    return f"https://raw.githubusercontent.com/{parts[0]}/{parts[1]}/main"
-
-
 def load_updater_config(paths: RuntimePaths) -> dict[str, Any]:
     cfg: dict[str, Any] = {
         "enabled": True,
         "interval_seconds": int(
             os.getenv("FOCUS_NOW_UPDATE_INTERVAL_SECONDS", str(DEFAULT_UPDATE_INTERVAL_SECONDS))
         ),
-        "dist_repo": paths.dist_repo,
-        "mirror_base": normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE")),
+        "portal_base": (
+            normalize_mirror_base(os.getenv("FOCUS_NOW_PORTAL_BASE"))
+            or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
+            or paths.portal_base
+            or DEFAULT_PORTAL_BASE
+        ),
         "keep_releases": DEFAULT_KEEP_RELEASES,
         "defer_on_active_capsule": True,
     }
@@ -301,33 +285,31 @@ def load_updater_config(paths: RuntimePaths) -> dict[str, Any]:
                 cfg[key] = int(val)
             except ValueError:
                 pass
-        elif key == "dist_repo" and val:
-            cfg[key] = val
-        elif key == "mirror_base":
-            cfg[key] = normalize_mirror_base(val)
+        elif key in {"portal_base", "mirror_base"}:
+            normalized = normalize_mirror_base(val)
+            if normalized:
+                cfg["portal_base"] = normalized
     return cfg
 
 
 def save_updater_config(paths: RuntimePaths, cfg: dict[str, Any]) -> Path:
     paths.config_dir.mkdir(parents=True, exist_ok=True)
+    portal_base = (
+        normalize_mirror_base(cfg.get("portal_base"))
+        or normalize_mirror_base(cfg.get("mirror_base"))
+        or paths.portal_base
+        or DEFAULT_PORTAL_BASE
+    )
     lines = [
-        "# Focus-Now 自动更新配置（每 12 小时静默检查新版本）",
+        "# Focus-Now 自动更新配置（每 12 小时静默检查发布源）",
         f"enabled: {'true' if cfg.get('enabled', True) else 'false'}",
         f"interval_seconds: {int(cfg.get('interval_seconds', DEFAULT_UPDATE_INTERVAL_SECONDS))}",
-        f"dist_repo: {json.dumps(str(cfg.get('dist_repo', paths.dist_repo)), ensure_ascii=False)}",
+        f"portal_base: {json.dumps(portal_base, ensure_ascii=False)}",
+        f"keep_releases: {max(2, int(cfg.get('keep_releases', DEFAULT_KEEP_RELEASES)))}",
+        f"defer_on_active_capsule: {'true' if cfg.get('defer_on_active_capsule', True) else 'false'}",
+        "",
     ]
-    mirror_base = normalize_mirror_base(cfg.get("mirror_base"))
-    if mirror_base:
-        lines.append(f"mirror_base: {json.dumps(mirror_base, ensure_ascii=False)}")
-    lines.extend(
-        [
-            f"keep_releases: {max(2, int(cfg.get('keep_releases', DEFAULT_KEEP_RELEASES)))}",
-            f"defer_on_active_capsule: {'true' if cfg.get('defer_on_active_capsule', True) else 'false'}",
-            "",
-        ]
-    )
-    rendered = "\n".join(lines)
-    paths.updater_config_file.write_text(rendered, encoding="utf-8")
+    paths.updater_config_file.write_text("\n".join(lines), encoding="utf-8")
     return paths.updater_config_file
 
 
@@ -525,6 +507,9 @@ def find_executable(name: str, extra_candidates: tuple[str, ...] = ()) -> str | 
 
 
 def find_uv_bin() -> str:
+    managed = resolve_paths().runtime_dir / "bin/uv"
+    if _is_executable_file(managed):
+        return str(managed)
     env_uv = os.getenv("FOCUS_NOW_UV", "").strip()
     if env_uv and Path(env_uv).is_file():
         return env_uv
@@ -539,7 +524,7 @@ def find_uv_bin() -> str:
     )
     if not found:
         raise FocusCtlError(
-            "Could not find 'uv'. Install it first: curl -LsSf https://astral.sh/uv/install.sh | sh"
+            "未找到 uv，请重新执行安装命令。"
         )
     return found
 
@@ -569,6 +554,9 @@ def discover_runtime_path(*, resolved_lark_cli: str | None = None) -> str:
     if lark_bin:
         add_dir(Path(lark_bin).parent, allow_temp_dir=True)
 
+    runtime = resolve_paths().runtime_dir
+    add_dir(runtime / "bin", allow_temp_dir=True)
+    add_dir(runtime / "node/bin", allow_temp_dir=True)
     for tool in ("uv", "node", "npm", "traex", "traecli", "doubao"):
         located = shutil.which(tool)
         if located and not _is_ephemeral_sandbox_dir(located):
@@ -786,6 +774,18 @@ def download_and_verify(
     raise FocusCtlError(f"Failed to download {dest_path.name} from all sources: {' | '.join(errors)}")
 
 
+def resolve_portal_base(paths: RuntimePaths, override: str | None = None) -> str:
+    cfg = load_updater_config(paths)
+    return (
+        normalize_mirror_base(override)
+        or normalize_mirror_base(os.getenv("FOCUS_NOW_PORTAL_BASE"))
+        or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
+        or normalize_mirror_base(cfg.get("portal_base"))
+        or normalize_mirror_base(paths.portal_base)
+        or DEFAULT_PORTAL_BASE
+    )
+
+
 def resolve_manifest_urls(
     paths: RuntimePaths,
     *,
@@ -798,34 +798,14 @@ def resolve_manifest_urls(
     env_url = os.getenv("FOCUS_NOW_MANIFEST_URL", "").strip()
     if env_url:
         return [_resolve_url_or_path(env_url)]
-    cfg = load_updater_config(paths)
-    repo = str(cfg.get("dist_repo") or paths.dist_repo).strip()
-    effective_mirror = (
-        normalize_mirror_base(mirror_base)
-        or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
-        or normalize_mirror_base(cfg.get("mirror_base"))
-    )
-    pages_base = pages_base_for_repo(repo)
-    raw_base = raw_base_for_repo(repo)
-
+    effective_portal = resolve_portal_base(paths, override=mirror_base)
     urls: list[str] = []
     if version:
         norm = normalize_version(version)
-        urls.append(f"https://github.com/{repo}/releases/download/v{norm}/manifest.json")
-        if effective_mirror:
-            urls.append(f"{effective_mirror}/releases/latest/manifest.json")
-        if pages_base:
-            urls.append(f"{pages_base}/releases/latest/manifest.json")
-        if raw_base:
-            urls.append(f"{raw_base}/docs/releases/latest/manifest.json")
+        urls.append(f"{effective_portal}/releases/v{norm}/manifest.json")
+        urls.append(f"{effective_portal}/releases/latest/manifest.json")
     else:
-        if effective_mirror:
-            urls.append(f"{effective_mirror}/releases/latest/manifest.json")
-        if pages_base:
-            urls.append(f"{pages_base}/releases/latest/manifest.json")
-        if raw_base:
-            urls.append(f"{raw_base}/docs/releases/latest/manifest.json")
-        urls.append(f"https://github.com/{repo}/releases/latest/download/manifest.json")
+        urls.append(f"{effective_portal}/releases/latest/manifest.json")
 
     deduped: list[str] = []
     for item in urls:
@@ -903,26 +883,8 @@ def build_asset_fallback_urls(
 ) -> list[str]:
     if not manifest_base_url.startswith(("http://", "https://")):
         return []
-    cfg = load_updater_config(paths)
-    repo = str(cfg.get("dist_repo") or paths.dist_repo).strip()
-    effective_mirror = (
-        normalize_mirror_base(mirror_base)
-        or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
-        or normalize_mirror_base(cfg.get("mirror_base"))
-    )
-    pages_base = pages_base_for_repo(repo)
-    raw_base = raw_base_for_repo(repo)
-    norm = normalize_version(version)
-
-    fallbacks: list[str] = []
-    if effective_mirror:
-        fallbacks.append(f"{effective_mirror}/releases/latest/{filename}")
-    if pages_base:
-        fallbacks.append(f"{pages_base}/releases/latest/{filename}")
-    if raw_base:
-        fallbacks.append(f"{raw_base}/docs/releases/latest/{filename}")
-    fallbacks.append(f"https://github.com/{repo}/releases/download/v{norm}/{filename}")
-    return fallbacks
+    effective_portal = resolve_portal_base(paths, override=mirror_base)
+    return [f"{effective_portal}/releases/latest/{filename}"]
 
 
 def select_macos_app_asset(manifest: dict[str, Any], machine_arch: str | None = None) -> dict[str, Any]:
@@ -947,19 +909,146 @@ def select_macos_app_asset(manifest: dict[str, Any], machine_arch: str | None = 
 def safe_extract_tar_gz(archive_path: Path, dest_dir: Path) -> None:
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest_resolved = dest_dir.resolve()
-    with tarfile.open(archive_path, "r:gz") as tar:
+    with tarfile.open(archive_path, "r:*") as tar:
         for member in tar.getmembers():
             member_path = (dest_resolved / member.name).resolve()
             if not str(member_path).startswith(str(dest_resolved) + os.sep) and member_path != dest_resolved:
                 raise FocusCtlError(f"Unsafe tar path detected: {member.name}")
             if member.issym() or member.islnk():
                 link_target = Path(member.linkname)
-                if link_target.is_absolute():
+                if link_target.is_absolute() or not (member_path.parent / link_target).resolve().is_relative_to(dest_resolved):
                     raise FocusCtlError(f"Unsafe absolute symlink in archive: {member.name}")
         extract_kwargs: dict[str, Any] = {}
         if sys.version_info >= (3, 12):
             extract_kwargs["filter"] = "data"
         tar.extractall(path=dest_resolved, **extract_kwargs)
+
+
+def machine_arch() -> str:
+    arch = platform.machine().lower()
+    return {"aarch64": "arm64", "amd64": "x86_64"}.get(arch, arch)
+
+
+def runtime_asset(paths: RuntimePaths, kind: str, spec: dict[str, str]) -> Path:
+    """Install one pinned archive atomically. Previous versions can still serve a rollback."""
+    sha = spec.get("sha256", "")
+    entry = Path(spec.get("entry", ""))
+    if (not re.fullmatch("[a-f0-9]{64}", sha) or not entry.parts
+            or entry.is_absolute() or ".." in entry.parts):
+        raise FocusCtlError(f"Invalid {kind} runtime manifest")
+    target = paths.runtime_dir / f"{kind}-{sha}"
+    binary = target / entry
+    if not binary.exists():
+        _progress_log(f"准备运行依赖 {kind}…")
+        paths.runtime_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=paths.runtime_dir) as tmp:
+            archive = download_and_verify(spec["url"], Path(tmp) / "archive", sha, timeout=180)
+            stage = Path(tmp) / "stage"
+            safe_extract_tar_gz(archive, stage)
+            if not (stage / entry).exists():
+                raise FocusCtlError(f"{kind} 缺少入口 {entry}")
+            if kind == "doubao":
+                manifest = json.loads((stage / entry.parent / "manifest.json").read_text())
+                if manifest.get("target") != "darwin-arm64" or manifest.get("entrypoint") != "doubao":
+                    raise FocusCtlError("豆包工作 CLI 运行包不匹配")
+                if subprocess.run(["/usr/bin/codesign", "--verify", str(stage / entry)], capture_output=True).returncode:
+                    raise FocusCtlError("豆包工作 CLI 签名检查未通过")
+            if not target.exists():
+                os.replace(stage, target)
+    if kind == "wheels":
+        if not binary.is_dir() or not any(binary.glob("*.whl")):
+            raise FocusCtlError("离线软件包缺失")
+    elif not _is_executable_file(binary):
+        raise FocusCtlError(f"{kind} 运行环境不完整，请重新安装")
+    return binary
+
+
+def _runtime_specs(manifest: dict[str, Any], url: str) -> dict[str, dict]:
+    specs = manifest["assets"].get("runtime", {}).get(machine_arch(), {})
+    return {key: {**spec, "url": _resolve_url_or_path(spec["url"], url)} for key, spec in specs.items()}
+
+
+def _current_runtime(paths: RuntimePaths) -> dict:
+    file = paths.current_link / "runtime.json"
+    return json.loads(file.read_text()) if file.exists() else {}
+
+
+def _activate_runtime(paths: RuntimePaths) -> None:
+    folders = [paths.runtime_dir / "bin", paths.runtime_dir / "node/bin", Path.home() / ".npm-global/bin"]
+    os.environ["PATH"] = os.pathsep.join([*(str(p) for p in folders if p.is_dir()), os.getenv("PATH", "")])
+
+
+def _install_native_tool(kind: str) -> tuple[bool, str]:
+    paths = resolve_paths()
+    item = _current_runtime(paths).get(kind)
+    if not item:
+        return False, "当前版本未提供该架构的运行包，请通过官方安装入口重新安装。"
+    try:
+        binary = runtime_asset(paths, kind, item)
+        if kind == "node":
+            atomic_symlink(binary.parent.parent, paths.runtime_dir / "node")
+        else:
+            atomic_symlink(binary, paths.runtime_dir / "bin" / binary.name)
+        _activate_runtime(paths)
+        return True, "installed"
+    except (FocusCtlError, OSError, tarfile.TarError, ValueError, subprocess.TimeoutExpired) as exc:
+        return False, f"{kind} 安装失败，请检查网络连接后重试。{type(exc).__name__}"
+
+
+def _ensure_node_for_wrappers() -> None:
+    # Native CLI packages need no npm. Retain existing npm-based user installations.
+    if shutil.which("node"):
+        return
+    for name in ("lark-cli", "doubao"):
+        path = find_executable(name, (f"~/.npm-global/bin/{name}", f"/opt/homebrew/bin/{name}", f"/usr/local/bin/{name}"))
+        if not path:
+            continue
+        with open(path, "rb") as stream:
+            if b"node" in stream.readline(96) and Path(path).resolve().suffix in {".js", ".cjs", ".mjs"}:
+                ok, msg = _install_native_tool("node")
+                if not ok:
+                    raise FocusCtlError(msg)
+                return
+
+
+def _write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False, encoding="utf-8") as f:
+        f.write(text)
+    os.replace(f.name, path)
+
+
+def _copy_atomic(source: Path, target: Path, mode: int = 0o600) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as f:
+        tmp = Path(f.name)
+        f.write(source.read_bytes())
+    try:
+        tmp.chmod(mode)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def sync_install_tools(paths: RuntimePaths) -> None:
+    """Sync only files authenticated by the activated release, never the staging directory."""
+    release = paths.current_link
+    if not (release / "manifest.json").exists():
+        return
+    assets = json.loads((release / "manifest.json").read_text())["assets"]
+    for key, name in (("shim", "focus-ctl"), ("skill", "SKILL.md")):
+        if key not in assets:
+            continue
+        source = release / name
+        if _sha256_file(source) != assets[key].get("sha256"):
+            raise ChecksumMismatchError(f"Cached {name} checksum mismatch")
+        if key == "shim":
+            _copy_atomic(source, paths.bin_dir / name, 0o755)
+        elif os.getenv("FOCUS_NOW_SKIP_LOCAL_SKILL") != "1" and paths.home == (Path.home() / ".focus-now").resolve():
+            for folder in (".agents", ".codex", ".claude"):
+                root = Path.home() / folder / "skills"
+                if folder == ".agents" or root.is_dir():
+                    _copy_atomic(source, root / "focus-now-setup" / name)
 
 
 def stage_release(
@@ -974,6 +1063,13 @@ def stage_release(
     release_dir = paths.releases_dir / f"v{version}"
     assets = manifest["assets"]
     ctl_info = assets.get("focus_ctl") if isinstance(assets.get("focus_ctl"), dict) else None
+    if manifest.get("schema_version") == 2:
+        for key in ("backend_wheel", "macos_app", "focus_ctl", "shim", "skill"):
+            item = select_macos_app_asset(manifest) if key == "macos_app" else assets.get(key)
+            if not item or not re.fullmatch(r"[0-9a-f]{64}", item.get("sha256", "")):
+                raise FocusCtlError(f"Missing or invalid {key} checksum")
+            if item.get("filename") and Path(item["filename"]).name != item["filename"]:
+                raise FocusCtlError(f"Invalid asset name for {key}")
     if release_dir.exists() and (release_dir / "VERSION").exists() and not force:
         # The last auto-update may have staged everything but deferred the switch.
         # Only install cached updater code if the current manifest authenticates its contents.
@@ -983,6 +1079,15 @@ def stage_release(
                 ctl_info["sha256"]
             ).strip().lower():
                 raise ChecksumMismatchError("Cached focus_ctl.py is missing or differs from the release manifest")
+            # v0.1.17 can have staged a v2 release without its new auxiliary files.
+            if manifest.get("schema_version") == 2:
+                for key, name in (("shim", "focus-ctl"), ("skill", "SKILL.md")):
+                    item = assets[key]
+                    local = release_dir / name
+                    if not local.is_file() or _sha256_file(local) != item["sha256"]:
+                        download_and_verify(item["url"], local, item["sha256"], base_url=manifest_base_url)
+                _write_private(release_dir / "manifest.json", json.dumps(manifest))
+                _write_private(release_dir / "runtime.json", json.dumps(_runtime_specs(manifest, manifest_base_url)))
             return release_dir, cached
         return release_dir, None
 
@@ -991,7 +1096,6 @@ def stage_release(
         raise FocusCtlError("Manifest missing assets.backend_wheel")
     app_info = select_macos_app_asset(manifest)
 
-    uv_bin = find_uv_bin()
     staging_dir = paths.releases_dir / f".staging-v{version}-{os.getpid()}"
     if staging_dir.exists():
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1043,46 +1147,36 @@ def stage_release(
                 ),
             )
 
-        # Build isolated Python 3.12 venv and install wheel (with mirror fallbacks)
-        backend_dir = staging_dir / "backend"
-        venv_dir = backend_dir / ".venv"
-        backend_dir.mkdir(parents=True, exist_ok=True)
+        for key, filename in (("shim", "focus-ctl"), ("skill", "SKILL.md")):
+            if key in assets:
+                item = assets[key]
+                if not item.get("sha256"):
+                    raise FocusCtlError(f"Missing {key} checksum")
+                download_and_verify(item["url"], staging_dir / filename, item["sha256"], base_url=manifest_base_url)
 
-        venv_attempts: list[tuple[list[str], dict[str, str] | None]] = [
-            ([uv_bin, "venv", "--relocatable", "--python", "3.12", str(venv_dir)], None),
-            ([uv_bin, "venv", "--relocatable", "--python", ">=3.12", str(venv_dir)], None),
-        ]
-        if not os.getenv("UV_PYTHON_INSTALL_MIRROR", "").strip():
-            mirror_env = os.environ.copy()
-            mirror_env["UV_PYTHON_INSTALL_MIRROR"] = DEFAULT_PYTHON_INSTALL_MIRROR
-            venv_attempts.append(
-                ([uv_bin, "venv", "--relocatable", "--python", "3.12", str(venv_dir)], mirror_env)
-            )
-        venv_res: subprocess.CompletedProcess[str] | None = None
-        for cmd, cmd_env in venv_attempts:
-            venv_res = subprocess.run(cmd, capture_output=True, text=True, env=cmd_env)
-            if venv_res.returncode == 0:
-                break
-        if venv_res is None or venv_res.returncode != 0:
-            detail = (venv_res.stderr.strip() or venv_res.stdout.strip()) if venv_res else "unknown error"
-            raise FocusCtlError(f"uv venv failed: {detail}")
-
-        pip_base = [uv_bin, "pip", "install", "--python", str(venv_dir / "bin" / "python")]
-        pip_attempts: list[list[str]] = [[*pip_base, str(wheel_path)]]
-        for mirror_index in FALLBACK_PYPI_INDEXES:
-            pip_attempts.append([*pip_base, "--default-index", mirror_index, str(wheel_path)])
-        pip_res: subprocess.CompletedProcess[str] | None = None
-        for cmd in pip_attempts:
-            pip_res = subprocess.run(cmd, capture_output=True, text=True)
-            if pip_res.returncode == 0:
-                break
-        if pip_res is None or pip_res.returncode != 0:
-            detail = (pip_res.stderr.strip() or pip_res.stdout.strip()) if pip_res else "unknown error"
-            raise FocusCtlError(f"uv pip install wheel failed: {detail}")
-
-        focus_serve_bin = venv_dir / "bin" / "focus-serve"
-        if not focus_serve_bin.exists():
-            raise FocusCtlError(f"Installed wheel missing focus-serve entrypoint at {focus_serve_bin}")
+        specs = _runtime_specs(manifest, manifest_base_url)
+        if not {"python", "uv", "wheels"}.issubset(specs):
+            raise FocusCtlError("缺少离线运行环境清单，请使用新版安装入口。")
+        (staging_dir / "runtime.json").write_text(json.dumps(specs))
+        py = runtime_asset(paths, "python", specs["python"])
+        uv = runtime_asset(paths, "uv", specs["uv"])
+        wheels = runtime_asset(paths, "wheels", specs["wheels"])
+        atomic_symlink(uv, paths.runtime_dir / "bin/uv")
+        venv_dir = staging_dir / "backend/.venv"
+        venv_dir.parent.mkdir(parents=True, exist_ok=True)
+        # No user index, shared package cache or implicit interpreter download on the target Mac.
+        base = [str(uv), "--no-config", "--offline", "--no-python-downloads", "--no-cache"]
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("UV_", "PIP_", "PYTHON"))}
+        for command in (
+            ["venv", "--relocatable", "--python", str(py), str(venv_dir)],
+            ["pip", "install", "--no-index", "--only-binary", ":all:", "--find-links", str(wheels),
+             "--python", str(venv_dir / "bin/python"), str(wheel_path)],
+        ):
+            res = subprocess.run([*base, *command], env=env, text=True, capture_output=True, timeout=120)
+            if res.returncode:
+                raise FocusCtlError(f"离线创建环境失败 {res.stderr[-500:]}")
+        if not (venv_dir / "bin/focus-serve").is_file():
+            raise FocusCtlError("离线安装未生成服务入口")
 
         # Unpack FocusNow.app
         safe_extract_tar_gz(app_archive_path, staging_dir)
@@ -1240,6 +1334,8 @@ def build_launchagent_plists(paths: RuntimePaths) -> dict[str, dict[str, Any]]:
         "PATH": runtime_path,
         "FOCUS_NOW_HOME": str(paths.home),
         "PYTHONUNBUFFERED": "1",
+        "LARKSUITE_CLI_NO_UPDATE_NOTIFIER": "1",
+        "LARKSUITE_CLI_NO_SKILLS_NOTIFIER": "1",
     }
     if resolved_lark:
         backend_env["FOCUS_NOW_LARK_CLI_BIN"] = resolved_lark
@@ -1272,14 +1368,12 @@ def build_launchagent_plists(paths: RuntimePaths) -> dict[str, dict[str, Any]]:
         },
     }
 
+    portal_base = resolve_portal_base(paths)
     updater_env: dict[str, str] = {
         "PATH": runtime_path,
         "FOCUS_NOW_HOME": str(paths.home),
-        "FOCUS_NOW_DIST_REPO": str(updater_cfg.get("dist_repo") or paths.dist_repo),
+        "FOCUS_NOW_PORTAL_BASE": portal_base,
     }
-    mirror_base = normalize_mirror_base(updater_cfg.get("mirror_base"))
-    if mirror_base:
-        updater_env["FOCUS_NOW_MIRROR_BASE"] = mirror_base
 
     updater_plist = {
         "Label": UPDATER_LABEL,
@@ -1307,6 +1401,9 @@ def write_launchagent_plists(paths: RuntimePaths) -> list[Path]:
     written: list[Path] = []
     for label, payload in build_launchagent_plists(paths).items():
         target = _plist_path(paths, label)
+        if label == UPDATER_LABEL and not load_updater_config(paths)["enabled"]:
+            target.unlink(missing_ok=True)
+            continue
         with target.open("wb") as fh:
             plistlib.dump(payload, fh, fmt=plistlib.FMT_XML)
         written.append(target)
@@ -1450,12 +1547,14 @@ def start_services(
             kickstart=True,
             reload_plist=True,
         )
-        _launchctl_bootstrap_and_kickstart(
-            _plist_path(paths, UPDATER_LABEL),
-            UPDATER_LABEL,
-            kickstart=False,
-            reload_plist=True,
-        )
+        # Auto-update runs inside this very job. Booting it out would kill the switch
+        # after restarting only the backend, before the client and rollback guard.
+        if load_updater_config(paths)["enabled"]:
+            _launchctl_bootstrap_and_kickstart(
+                _plist_path(paths, UPDATER_LABEL), UPDATER_LABEL, kickstart=False, reload_plist=False
+            )
+        elif _launchctl_is_loaded(UPDATER_LABEL):
+            _launchctl_bootout(UPDATER_LABEL)
         if should_start_client:
             _launchctl_bootstrap_and_kickstart(
                 _plist_path(paths, CLIENT_LABEL),
@@ -1605,6 +1704,7 @@ def _restore_previous_release(
     try:
         atomic_symlink(previous, paths.current_link)
         _restore_ctl_backup(paths, ctl_backup)
+        sync_install_tools(paths)
         start_services(
             paths, use_launchagents=use_launchagents, start_client=start_client, verify_version=version
         )
@@ -1657,7 +1757,7 @@ def _inspect_lark_cli_auth(lark_bin: str) -> dict[str, Any]:
 
     missing_scopes = [s for s in REQUIRED_FEISHU_IM_SCOPES if s not in granted_scopes]
     user_ready = bool(
-        open_id
+        res.returncode == 0 and data.get("ok") is not False and open_id
         and status_str not in {"missing", "expired", "revoked"}
         and token_status not in {"expired", "invalid", "missing"}
         and not missing_scopes
@@ -1955,7 +2055,7 @@ def init_default_configs(
         elif chosen_provider in {"doubao", "doubao-cli", "doubao_cli"}:
             llm_yaml = "\n".join(
                 [
-                    "# Stage 2 AI Judge 配置（本机豆包工作 CLI，免研发网络权限与 API Key）",
+                    "# Stage 2 AI Judge 配置（本机豆包工作 CLI，免 API Key）",
                     'provider: "doubao"',
                     f"model: {json.dumps(model or 'Doubao 2.1 Turbo', ensure_ascii=False)}",
                     'cli_bin: "doubao"',
@@ -1981,7 +2081,7 @@ def init_default_configs(
                     "",
                 ]
             )
-        llm_path.write_text(llm_yaml, encoding="utf-8")
+        _write_private(llm_path, llm_yaml)
         written["llm.yaml"] = "created"
     else:
         written["llm.yaml"] = "preserved"
@@ -1995,6 +2095,13 @@ def init_default_configs(
     return written
 
 
+def _args_portal_base(args: argparse.Namespace) -> str | None:
+    return (
+        normalize_mirror_base(getattr(args, "portal_base", None))
+        or normalize_mirror_base(getattr(args, "mirror_base", None))
+    )
+
+
 def _install_release(
     paths: RuntimePaths,
     *,
@@ -2005,18 +2112,23 @@ def _install_release(
     no_launchagents: bool = False,
     no_start: bool = False,
     no_client: bool = False,
+    require_idle: bool = False,
 ) -> dict[str, Any]:
     paths.ensure_base_dirs()
-    effective_mirror = normalize_mirror_base(mirror_base) or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
-    prev_mirror_env = os.environ.get("FOCUS_NOW_MIRROR_BASE")
-    if effective_mirror:
-        os.environ["FOCUS_NOW_MIRROR_BASE"] = effective_mirror
+    effective_portal = (
+        normalize_mirror_base(mirror_base)
+        or normalize_mirror_base(os.getenv("FOCUS_NOW_PORTAL_BASE"))
+        or normalize_mirror_base(os.getenv("FOCUS_NOW_MIRROR_BASE"))
+    )
+    prev_portal_env = os.environ.get("FOCUS_NOW_PORTAL_BASE")
+    if effective_portal:
+        os.environ["FOCUS_NOW_PORTAL_BASE"] = effective_portal
     try:
         manifest_urls = resolve_manifest_urls(
             paths,
             manifest_url=manifest_url,
             version=version,
-            mirror_base=effective_mirror,
+            mirror_base=effective_portal,
         )
         manifest, resolved_url = fetch_manifest_with_fallback(
             manifest_urls,
@@ -2026,15 +2138,19 @@ def _install_release(
 
         append_updater_log(paths, f"install started: target=v{target_version}, manifest={resolved_url}")
         release_dir, staged_ctl = stage_release(paths, manifest, resolved_url, force=force)
+        if require_idle and not idle_for_migration(paths):
+            raise FocusCtlError("存在未处理提醒或无法确认队列状态，已暂缓迁移。")
         atomic_symlink(release_dir, paths.current_link)
         _self_update_ctl(paths, staged_ctl)
+        sync_install_tools(paths)
 
         # Ensure default configs exist without overwriting existing personalized files
         init_default_configs(paths, llm_provider="auto", force=False)
-        if effective_mirror:
+        if effective_portal:
             cfg = load_updater_config(paths)
-            if normalize_mirror_base(cfg.get("mirror_base")) != effective_mirror:
-                cfg["mirror_base"] = effective_mirror
+            if (normalize_mirror_base(cfg.get("portal_base")) != effective_portal
+                    or "portal_base:" not in paths.updater_config_file.read_text()):
+                cfg["portal_base"] = effective_portal
                 save_updater_config(paths, cfg)
 
         use_launchd = (not no_launchagents) and platform.system() == "Darwin"
@@ -2068,19 +2184,20 @@ def _install_release(
             "home": str(paths.home),
         }
     finally:
-        if prev_mirror_env is None:
-            os.environ.pop("FOCUS_NOW_MIRROR_BASE", None)
+        if prev_portal_env is None:
+            os.environ.pop("FOCUS_NOW_PORTAL_BASE", None)
         else:
-            os.environ["FOCUS_NOW_MIRROR_BASE"] = prev_mirror_env
+            os.environ["FOCUS_NOW_PORTAL_BASE"] = prev_portal_env
 
 
 def cmd_install(args: argparse.Namespace) -> int:
-    paths = resolve_paths(args.dist_repo)
+    portal_override = _args_portal_base(args)
+    paths = resolve_paths(portal_override)
     payload = _install_release(
         paths,
         manifest_url=args.manifest_url,
         version=args.version,
-        mirror_base=getattr(args, "mirror_base", None),
+        mirror_base=portal_override,
         force=args.force,
         no_launchagents=args.no_launchagents,
         no_start=args.no_start,
@@ -2090,8 +2207,31 @@ def cmd_install(args: argparse.Namespace) -> int:
     return 0
 
 
+def idle_for_migration(paths: RuntimePaths) -> bool:
+    # Missing health is not a guarantee that the in-memory queue is empty.
+    backend = http_get_json(paths.backend_health_url) or {}
+    client = http_get_json(paths.client_health_url) or {}
+    return bool(backend.get("ok") is True and client.get("ok") is True
+                and backend.get("active_alerts") == 0 and backend.get("pending_snoozes") == 0
+                and client.get("has_active_alert") is False)
+
+
+def repair_version_drift(paths: RuntimePaths, version: str, *, auto: bool) -> bool:
+    """Recover an interrupted switch even if the on-disk version already matches."""
+    backend = http_get_json(paths.backend_health_url) or {}
+    client = http_get_json(paths.client_health_url) or {}
+    if backend.get("version") == version and (not client or client.get("app_version") == version):
+        return False
+    if client.get("has_active_alert") or backend.get("active_alerts") or backend.get("pending_snoozes"):
+        return False
+    start_services(paths, use_launchagents=True, start_client=bool(client) or not auto, verify_version=version)
+    sync_install_tools(paths)
+    return True
+
+
 def cmd_update(args: argparse.Namespace) -> int:
-    paths = resolve_paths(args.dist_repo)
+    portal_override = _args_portal_base(args)
+    paths = resolve_paths(portal_override)
     paths.ensure_base_dirs()
 
     with acquire_updater_lock(paths) as locked:
@@ -2107,16 +2247,15 @@ def cmd_update(args: argparse.Namespace) -> int:
             return 0
 
         current_ver = get_installed_version(paths)
-        effective_mirror = normalize_mirror_base(getattr(args, "mirror_base", None))
-        prev_mirror_env = os.environ.get("FOCUS_NOW_MIRROR_BASE")
-        if effective_mirror:
-            os.environ["FOCUS_NOW_MIRROR_BASE"] = effective_mirror
+        prev_portal_env = os.environ.get("FOCUS_NOW_PORTAL_BASE")
+        if portal_override:
+            os.environ["FOCUS_NOW_PORTAL_BASE"] = portal_override
         try:
             manifest_urls = resolve_manifest_urls(
                 paths,
                 manifest_url=args.manifest_url,
                 version=args.version,
-                mirror_base=effective_mirror,
+                mirror_base=portal_override,
             )
             try:
                 manifest, resolved_url = fetch_manifest_with_fallback(
@@ -2137,6 +2276,9 @@ def cmd_update(args: argparse.Namespace) -> int:
 
             target_ver = manifest["version"]
             if not args.force and not is_newer_version(target_ver, current_ver):
+                if (not args.no_launchagents and platform.system() == "Darwin"
+                        and _launchagents_installed(paths) and current_ver and not args.no_client):
+                    repair_version_drift(paths, current_ver, auto=args.auto)
                 write_updater_state(
                     paths,
                     {
@@ -2163,11 +2305,11 @@ def cmd_update(args: argparse.Namespace) -> int:
             append_updater_log(paths, f"update staging: {current_ver} -> {target_ver} (manifest={resolved_url})")
             release_dir, staged_ctl = stage_release(paths, manifest, resolved_url, force=args.force)
         finally:
-            if effective_mirror:
-                if prev_mirror_env is None:
-                    os.environ.pop("FOCUS_NOW_MIRROR_BASE", None)
+            if portal_override:
+                if prev_portal_env is None:
+                    os.environ.pop("FOCUS_NOW_PORTAL_BASE", None)
                 else:
-                    os.environ["FOCUS_NOW_MIRROR_BASE"] = prev_mirror_env
+                    os.environ["FOCUS_NOW_PORTAL_BASE"] = prev_portal_env
 
         # Defer silent restart while an alert capsule is actively visible on screen
         client_health_before = http_get_json(paths.client_health_url, timeout=1.5)
@@ -2176,11 +2318,19 @@ def cmd_update(args: argparse.Namespace) -> int:
             defer_retries = max(0, int(args.defer_retries))
             defer_wait = max(0.0, float(args.defer_wait_seconds))
             attempt = 0
-            while client_health_before and client_health_before.get("has_active_alert") is True:
+            def pending_alerts() -> bool:
+                if client_health_before and client_health_before.get("has_active_alert"):
+                    return True
+                if args.no_launchagents:
+                    return False
+                current = http_get_json(paths.backend_health_url, timeout=1.5) or {}
+                return bool(current.get("active_alerts") or current.get("pending_snoozes"))
+
+            while pending_alerts():
                 if attempt >= defer_retries:
                     append_updater_log(
                         paths,
-                        f"update deferred: active capsule visible after {defer_retries} retries (staged v{target_ver})",
+                        f"update deferred: pending alerts after {defer_retries} retries (staged v{target_ver})",
                     )
                     write_updater_state(
                         paths,
@@ -2228,6 +2378,7 @@ def cmd_update(args: argparse.Namespace) -> int:
                 start_client=should_restart_client,
                 verify_version=target_ver,
             )
+            sync_install_tools(paths)
         except Exception as exc:
             append_updater_log(paths, f"update FAILED for v{target_ver}: {exc}; rolling back...")
             rollback_error = _restore_previous_release(
@@ -2290,7 +2441,7 @@ def cmd_update(args: argparse.Namespace) -> int:
 
 
 def cmd_rollback(args: argparse.Namespace) -> int:
-    paths = resolve_paths(args.dist_repo)
+    paths = resolve_paths(_args_portal_base(args))
     with acquire_updater_lock(paths) as locked:
         if not locked:
             raise FocusCtlError("Cannot roll back while another update holds updater.lock")
@@ -2323,6 +2474,7 @@ def _rollback_locked(args: argparse.Namespace, paths: RuntimePaths) -> int:
     use_launchd = False if args.no_launchagents else None
     try:
         start_services(paths, use_launchagents=use_launchd, start_client=not args.no_client, verify_version=target_ver)
+        sync_install_tools(paths)
     except Exception as exc:
         recovery_error = _restore_previous_release(
             paths, previous, current_ver, use_launchagents=use_launchd, start_client=not args.no_client,
@@ -2411,6 +2563,94 @@ def cmd_status(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _model_command(paths: RuntimePaths, *args: str) -> subprocess.CompletedProcess:
+    python = paths.current_link / "backend/.venv/bin/python"
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("FOCUS_NOW_LLM_", "DEEPSEEK_", "OPENAI_"))}
+    env["PATH"] = discover_runtime_path()
+    return subprocess.run(
+        [str(python), "-I", "-m", "focus_now.cli.check_model", str(paths.config_dir), *args],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+
+
+def verify_model(paths: RuntimePaths) -> bool:
+    try:
+        return _model_command(paths).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def configured_provider(paths: RuntimePaths) -> str:
+    file = paths.config_dir / "llm.yaml"
+    if not file.exists():
+        return ""
+    result = _model_command(paths, "--describe")
+    if result.returncode:
+        raise FocusCtlError("无法解析现有模型配置，已保留原文件。请检查 llm.yaml。")
+    desc = json.loads(result.stdout)
+    provider = desc["provider"].lower()
+    # Pre-0.1.18 install --no-start could leave a generated empty API template behind.
+    if (provider == "deepseek" and not desc["has_key"] and desc["model"] == "deepseek-flash"
+            and file.read_text().startswith("# Stage 2 AI Judge 配置（OpenAI 兼容 HTTP 接口）")):
+        return ""
+    return provider
+
+
+def runtime_issues(version: str | None, backend: dict, client: dict, *, need_client: bool = True) -> list[str]:
+    issues = []
+    if not version or backend.get("ok") is not True or backend.get("version") != version:
+        issues.append("backend_version")
+    if (backend.get("poller_alive") is not True or backend.get("feishu_connected") is not True
+            or not backend.get("last_poll_at") or backend.get("last_poll_error")):
+        issues.append("feishu_poll")
+    if need_client:
+        if client.get("ok") is not True or client.get("app_version") != version:
+            issues.append("client_version")
+        if client.get("connection_state") != "connected" or not backend.get("ws_clients"):
+            issues.append("websocket")
+    return issues
+
+
+def agent_issues(paths: RuntimePaths, need_client: bool = True) -> list[str]:
+    required = [BACKEND_LABEL, *([CLIENT_LABEL] if need_client else [])]
+    issues = [label for label in required if not _launchctl_is_loaded(label)]
+    if _launchctl_is_loaded(UPDATER_LABEL) != load_updater_config(paths)["enabled"]:
+        issues.append(UPDATER_LABEL)
+    return issues
+
+
+def wait_until_ready(paths: RuntimePaths, version: str, need_client: bool, use_launchd: bool) -> list[str]:
+    deadline = time.monotonic() + float(os.environ.get("FOCUS_NOW_VERIFY_TIMEOUT", "90"))
+    while True:
+        backend = http_get_json(paths.backend_health_url) or {}
+        client = (http_get_json(paths.client_health_url) or {}) if need_client else {}
+        issues = runtime_issues(version, backend, client, need_client=need_client)
+        if not issues:
+            return agent_issues(paths, need_client) if use_launchd else []
+        if time.monotonic() >= deadline:
+            return issues
+        time.sleep(0.5)
+
+
+def verify_welcome(paths: RuntimePaths) -> bool:
+    try:
+        response = send_welcome(paths)
+    except (FocusCtlError, OSError, ValueError):
+        return False
+    expected = next((e["payload"]["alert_id"] for e in response.get("emitted_events", [])
+                     if e.get("type") == "alert.popup" and e.get("payload", {}).get("alert_id")), None)
+    if not response.get("ok") or not expected:
+        return False
+    deadline = time.monotonic() + min(15, float(os.environ.get("FOCUS_NOW_VERIFY_TIMEOUT", "15")))
+    while True:
+        snap = http_get_json(paths.client_health_url) or {}
+        if snap.get("last_welcome_alert_id") == expected and not snap.get("is_headless_test"):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.15)
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     paths = resolve_paths()
     uv_path: str | None = None
@@ -2430,21 +2670,25 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     client_health = http_get_json(paths.client_health_url, timeout=1.5)
     installed_ver = get_installed_version(paths)
 
-    llm_configured = config_files["llm.yaml"]
-    overall_ready = bool(
-        uv_path
-        and installed_ver
-        and lark_info["user_ready"]
-        and llm_configured
-        and all(config_files.values())
-        and backend_health
-        and backend_health.get("ok") is True
-        and client_health
-        and client_health.get("ok") is True
-    )
-
+    issues = runtime_issues(installed_ver, backend_health or {}, client_health or {})
+    if (paths.data_dir / "welcome.pending").exists():
+        issues.append("welcome_unconfirmed")
+    if platform.system() == "Darwin":
+        issues.extend(agent_issues(paths))
+    if not uv_path or not all(config_files.values()):
+        issues.append("install_files")
+    if not lark_info["user_ready"]:
+        issues.append("feishu_auth")
+    provider = (backend_health or {}).get("llm_provider")
+    if ((provider in {"doubao", "doubao-cli", "doubao_cli"} and not doubao_info.get("ready"))
+            or (provider in {"traex", "traecli"} and not traex_info.get("ready"))):
+        issues.append("model_login")
+    if not issues and not verify_model(paths):
+        issues.append("model_probe")
+    overall_ready = not issues
     report = {
         "ok": overall_ready,
+        "issues": issues,
         "home": str(paths.home),
         "installed_version": installed_ver,
         "uv": {"installed": bool(uv_path), "path": uv_path},
@@ -2463,6 +2707,8 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
     else:
         print(f"Focus-Now Doctor ({'READY' if overall_ready else 'NEEDS_ATTENTION'})")
+        if issues:
+            print("  待处理项目  " + "、".join(issues))
         print(f"  Home:        {paths.home}")
         print(f"  Version:     {installed_ver or 'not installed'}")
         print(f"  uv:          {uv_path or 'MISSING'}")
@@ -2485,7 +2731,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 
 def cmd_init_config(args: argparse.Namespace) -> int:
-    paths = resolve_paths(args.dist_repo)
+    paths = resolve_paths(_args_portal_base(args))
     paths.ensure_base_dirs()
     written = init_default_configs(
         paths,
@@ -2503,10 +2749,9 @@ def cmd_init_config(args: argparse.Namespace) -> int:
     return 0
 
 
-def cmd_test_capsule(_args: argparse.Namespace) -> int:
-    paths = resolve_paths()
+def send_welcome(paths: RuntimePaths) -> dict:
     now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    msg_id = f"om_welcome_{int(time.time())}"
+    msg_id = f"om_welcome_{time.time_ns()}"
     payload = {
         "messages": [
             {
@@ -2532,7 +2777,11 @@ def cmd_test_capsule(_args: argparse.Namespace) -> int:
             "action_hint": "点击「知道了」即可收起胶囊",
         },
     }
-    resp = http_post_json(paths.backend_ingest_url, payload, timeout=5.0)
+    return http_post_json(paths.backend_ingest_url, payload, timeout=5.0)
+
+
+def cmd_test_capsule(_args: argparse.Namespace) -> int:
+    resp = send_welcome(resolve_paths())
     print(json.dumps({"ok": True, "action": "test-capsule", "response": resp}, ensure_ascii=False))
     return 0
 
@@ -2582,6 +2831,11 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
         elif target.is_dir():
             shutil.rmtree(target, ignore_errors=True)
 
+    # A partially completed login must not survive an uninstall.
+    (paths.data_dir / "pending-auth.json").unlink(missing_ok=True)
+    for qr in ("feishu.png", "doubao.png"):
+        (paths.data_dir / "authorization" / qr).unlink(missing_ok=True)
+
     if args.purge_config:
         for target in (paths.config_dir, paths.data_dir):
             if target.is_dir():
@@ -2611,21 +2865,6 @@ def _progress_log(message: str) -> None:
     print(f"[Focus-Now] {message}", file=sys.stderr, flush=True)
 
 
-def find_npm_bin() -> str | None:
-    extra_bins: list[str] = [
-        "~/.volta/bin/npm",
-        "~/.npm-global/bin/npm",
-        "~/.local/bin/npm",
-        "/opt/homebrew/bin/npm",
-        "/usr/local/bin/npm",
-    ]
-    nvm_root = Path.home() / ".nvm" / "versions" / "node"
-    if nvm_root.is_dir():
-        for node_bin in sorted(nvm_root.glob("*/bin/npm"), reverse=True)[:4]:
-            extra_bins.append(str(node_bin))
-    return find_executable("npm", tuple(extra_bins))
-
-
 def open_on_desktop(target: str, *, app: str | None = None) -> bool:
     """Open a URL or image file on macOS desktop without raising."""
     if platform.system() != "Darwin":
@@ -2636,64 +2875,6 @@ def open_on_desktop(target: str, *, app: str | None = None) -> bool:
         return res.returncode == 0
     except Exception:
         return False
-
-
-def _ensure_npm_bin() -> str | None:
-    npm_bin = find_npm_bin()
-    if npm_bin:
-        return npm_bin
-    brew_bin = find_executable("brew", ("/opt/homebrew/bin/brew", "/usr/local/bin/brew"))
-    if not brew_bin:
-        return None
-    _progress_log("未检测到 npm，尝试通过 Homebrew 自动安装 node…")
-    try:
-        res = subprocess.run([brew_bin, "install", "node"], capture_output=True, text=True, timeout=240)
-        if res.returncode == 0:
-            return find_npm_bin()
-    except Exception:
-        pass
-    return None
-
-
-def _npm_install_global(
-    package: str,
-    *,
-    registries: tuple[str, ...] = ("", "https://registry.npmmirror.com", "https://registry.npmjs.org/"),
-) -> tuple[bool, str]:
-    npm_bin = _ensure_npm_bin()
-    if not npm_bin:
-        return False, "npm not found on PATH (install Node.js first)"
-
-    env = os.environ.copy()
-    env["PATH"] = discover_runtime_path()
-    last_err = ""
-    for reg in registries:
-        cmd = [npm_bin, "install", "-g", package]
-        if reg:
-            cmd.extend(["--registry", reg])
-        try:
-            res = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=180)
-        except Exception as exc:
-            last_err = str(exc)
-            continue
-        if res.returncode == 0:
-            return True, "installed"
-        combined = (res.stderr or "") + "\n" + (res.stdout or "")
-        last_err = combined.strip()[-400:]
-        if any(marker in combined.lower() for marker in ("eacces", "eperm", "permission denied")):
-            prefix = Path.home() / ".npm-global"
-            prefix.mkdir(parents=True, exist_ok=True)
-            prefix_cmd = [npm_bin, "install", "-g", "--prefix", str(prefix), package]
-            if reg:
-                prefix_cmd.extend(["--registry", reg])
-            try:
-                res2 = subprocess.run(prefix_cmd, capture_output=True, text=True, env=env, timeout=180)
-                if res2.returncode == 0:
-                    return True, f"installed_user_prefix:{prefix}"
-                last_err = ((res2.stderr or "") + "\n" + (res2.stdout or "")).strip()[-400:]
-            except Exception as exc:
-                last_err = str(exc)
-    return False, last_err or f"npm install failed for {package}"
 
 
 def _extract_json_object(raw: str) -> dict[str, Any]:
@@ -2742,70 +2923,41 @@ def _stream_command_with_popup(
     timeout_seconds: float,
     on_line: Any,
 ) -> tuple[int, list[str], bool]:
-    """Run a command, streaming merged stdout/stderr line-by-line until exit or timeout."""
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        bufsize=1,
-        env=env,
-        cwd=cwd,
-    )
-    lines: list[str] = []
-    q: queue.Queue[str | None] = queue.Queue()
-
-    def _reader() -> None:
-        assert proc.stdout is not None
-        try:
-            for line in proc.stdout:
-                q.put(line)
-        finally:
-            q.put(None)
-
-    reader = threading.Thread(target=_reader, daemon=True)
-    reader.start()
-
+    """Follow a login process. The user can still scan after a desktop-open failure."""
     deadline = time.monotonic() + max(5.0, timeout_seconds)
-    timed_out = False
-    eof = False
-    while not eof:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            timed_out = True
-            try:
+    lines: list[str] = []
+    # An unlinked file keeps credentials private and remains writable after this
+    # command returns auth_required. Closing a pipe instead can kill the login CLI.
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                                start_new_session=True, env=env, cwd=cwd)
+        offset = 0
+        partial = b""
+        while True:
+            rc = proc.poll()
+            chunk = os.pread(output.fileno(), 65536, offset)
+            offset += len(chunk)
+            partial += chunk
+            while b"\n" in partial or (rc is not None and partial and not chunk):
+                raw, _, partial = partial.partition(b"\n")
+                line = raw.decode(errors="replace").rstrip("\r")
+                lines.append(line)
+                if on_line(line):
+                    if rc is None:
+                        threading.Thread(target=proc.wait, daemon=True).start()
+                    return 2, lines, False
+            if rc is not None and not chunk:
+                return rc, lines, False
+            if time.monotonic() >= deadline:
                 proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
                 try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
                     proc.kill()
-                except Exception:
-                    pass
-            break
-        try:
-            item = q.get(timeout=min(0.5, remaining))
-        except queue.Empty:
-            if proc.poll() is not None and not reader.is_alive():
-                break
-            continue
-        if item is None:
-            eof = True
-            break
-        lines.append(item.rstrip("\n"))
-        should_abort = on_line(item)
-        if should_abort:
-            try:
-                proc.terminate()
-                proc.wait(timeout=3)
-            except Exception:
-                try:
-                    proc.kill()
-                except Exception:
-                    pass
-            break
-
-    rc = proc.wait(timeout=5) if proc.poll() is None else proc.returncode
-    return int(rc), lines, timed_out
+                    proc.wait()
+                return proc.returncode, lines, True
+            if not chunk:
+                time.sleep(0.1)
 
 
 def _run_feishu_config_init(
@@ -2830,12 +2982,10 @@ def _run_feishu_config_init(
                 if url in opened_urls:
                     continue
                 opened_urls.append(url)
-                if allow_popup:
-                    if open_on_desktop(url):
-                        _progress_log(f"已在浏览器弹出飞书应用初始化页面（{url}），请按页面提示完成确认，正在自动等待…")
-                    else:
-                        popup_failed_url = url
-                        return True
+                if not allow_popup or not open_on_desktop(url):
+                    popup_failed_url = url
+                    return True
+                _progress_log("已在浏览器打开飞书应用初始化页，请按页面提示确认，正在等待…")
             return False
 
         rc, out_lines, timed_out = _stream_command_with_popup(
@@ -2863,21 +3013,25 @@ def _run_feishu_config_init(
 
 
 def _generate_feishu_qr_png(lark_bin: str, url: str) -> str | None:
-    qr_path = "/tmp/focus_now_feishu_qr.png"
+    root = resolve_paths().data_dir / "authorization"
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    qr_path = root / "feishu.png"
+    qr_path.unlink(missing_ok=True)
     env = os.environ.copy()
     env["LARKSUITE_CLI_NO_UPDATE_NOTIFIER"] = "1"
     env["LARKSUITE_CLI_NO_SKILLS_NOTIFIER"] = "1"
     try:
         res = subprocess.run(
-            [lark_bin, "auth", "qrcode", url, "--output", qr_path],
+            [lark_bin, "auth", "qrcode", url, "--output", qr_path.name],
             capture_output=True,
             text=True,
             env=env,
-            cwd="/tmp",
+            cwd=root,
             timeout=10,
         )
-        if res.returncode == 0 and Path(qr_path).is_file():
-            return qr_path
+        if res.returncode == 0 and qr_path.is_file():
+            qr_path.chmod(0o600)
+            return str(qr_path)
     except Exception:
         pass
     return None
@@ -2889,13 +3043,16 @@ def ensure_feishu_auth(
     allow_popup: bool = True,
 ) -> dict[str, Any]:
     """Ensure lark-cli is installed and authorized for the 4 read-only IM scopes, popping up & waiting."""
+    pending = resolve_paths().data_dir / "pending-auth.json"
     info = probe_lark_cli()
     if info.get("user_ready"):
+        pending.unlink(missing_ok=True)
+        (pending.parent / "authorization/feishu.png").unlink(missing_ok=True)
         return {"ok": True, "status": "already_ready", "lark_cli": info, "warnings": []}
 
     if not info.get("installed"):
         _progress_log("未检测到可用的 @larksuite/cli，正在自动安装…")
-        installed_ok, detail = _npm_install_global("@larksuite/cli")
+        installed_ok, detail = _install_native_tool("lark")
         if not installed_ok:
             return {"ok": False, "status": "lark_cli_install_failed", "step": "feishu_install", "error": detail}
         info = probe_lark_cli()
@@ -2904,7 +3061,7 @@ def ensure_feishu_auth(
                 "ok": False,
                 "status": "lark_cli_install_failed",
                 "step": "feishu_install",
-                "error": info.get("error") or "lark-cli still not discoverable after npm install",
+                "error": info.get("error") or "lark-cli still not discoverable after native installation",
             }
         if info.get("user_ready"):
             return {"ok": True, "status": "already_ready", "lark_cli": info, "warnings": []}
@@ -2920,19 +3077,26 @@ def ensure_feishu_auth(
     did_config_init = False
     warnings: list[str] = []
     last_url: str | None = None
-    last_device_code: str | None = None
     last_qr_path: str | None = None
 
     while time.monotonic() < deadline:
-        init_res = subprocess.run(
-            [lark_bin, "auth", "login", "--scope", scope_str, "--no-wait", "--json"],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=25,
-        )
-        raw_combined = "\n".join(part for part in (init_res.stdout, init_res.stderr) if part).strip()
-        payload = _extract_json_object(init_res.stdout) or _extract_json_object(raw_combined)
+        # Resume only this exact unexpired user grant. Never print its redemption code.
+        try:
+            saved = json.loads(pending.read_text())
+            resuming = (saved["expires_at"] > time.time() and saved["scope"] == scope_str
+                        and saved["cli"] == lark_bin and bool(saved["device_code"]) and bool(saved["verification_url"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            resuming = False
+        if resuming:
+            payload, raw_combined = saved, ""
+        else:
+            pending.unlink(missing_ok=True)
+            init_res = subprocess.run(
+                [lark_bin, "auth", "login", "--scope", scope_str, "--no-wait", "--json"],
+                capture_output=True, text=True, env=env, timeout=25,
+            )
+            raw_combined = "\n".join(part for part in (init_res.stdout, init_res.stderr) if part).strip()
+            payload = _extract_json_object(init_res.stdout) or _extract_json_object(raw_combined)
         lowered = raw_combined.lower()
 
         verification_url = _extract_field_recursive(
@@ -2965,6 +3129,9 @@ def ensure_feishu_auth(
                     "qr_path": qr_path,
                     "error": "Unable to open browser automatically; please open the URL to finish Feishu app setup.",
                 }
+            if not cfg_res.get("ok") and not cfg_res.get("timed_out"):
+                return {"ok": False, "status": "feishu_config_failed", "step": "feishu_config_init",
+                        "error": "飞书应用初始化失败，请检查应用权限和网络。"}
             if cfg_res.get("timed_out"):
                 return {
                     "ok": False,
@@ -2998,21 +3165,30 @@ def ensure_feishu_auth(
 
         if verification_url and device_code:
             last_url = verification_url
-            last_device_code = device_code
+            if not resuming:
+                try:
+                    lifetime = min(600, max(1, int(payload.get("expires_in", 600))))
+                except (TypeError, ValueError):
+                    lifetime = 600
+                _write_private(pending, json.dumps({
+                    "cli": lark_bin, "scope": scope_str, "expires_at": time.time() + lifetime,
+                    "verification_url": verification_url, "device_code": device_code,
+                }))
             last_qr_path = _generate_feishu_qr_png(lark_bin, verification_url)
-            if allow_popup:
+            if resuming:
+                _progress_log("继续等待上一次飞书授权…")
+            elif allow_popup:
                 if not open_on_desktop(verification_url):
                     return {
                         "ok": False,
                         "status": "auth_required",
                         "step": "feishu_oauth",
                         "verification_url": verification_url,
-                        "device_code": device_code,
                         "qr_path": last_qr_path,
                         "error": "Unable to open browser automatically; please authorize via the link/QR code.",
                     }
                 _progress_log(
-                    f"已在浏览器弹出飞书只读授权页（{verification_url}），请点击「同意授权」，授权通过后将自动继续安装…"
+                    "已在浏览器打开飞书只读授权页，请点击「同意授权」，授权通过后将自动继续安装…"
                 )
             else:
                 _progress_log(f"飞书授权链接：{verification_url}（正在等待授权完成…）")
@@ -3032,13 +3208,13 @@ def ensure_feishu_auth(
                     "status": "auth_timeout",
                     "step": "feishu_oauth",
                     "verification_url": verification_url,
-                    "device_code": device_code,
                     "qr_path": last_qr_path,
                     "error": "Timed out waiting for Feishu OAuth approval.",
                 }
 
+            pending.unlink(missing_ok=True)
             poll_payload = _extract_json_object(poll_res.stdout) or _extract_json_object(poll_res.stderr)
-            if poll_res.returncode == 0:
+            if poll_res.returncode == 0 and poll_payload.get("ok") is not False:
                 if poll_payload.get("refresh_token_issued") is False:
                     warnings.append(
                         "飞书本次未签发 refresh_token，约 2 小时后可能需重新授权；建议在飞书开发者后台开启「刷新 user_access_token」并发布版本。"
@@ -3071,7 +3247,7 @@ def ensure_feishu_auth(
                 "step": "feishu_oauth",
                 "verification_url": verification_url,
                 "qr_path": last_qr_path,
-                "error": ((poll_res.stderr or poll_res.stdout or "").strip())[-400:],
+                "error": "飞书授权未通过，请检查应用权限或重新授权。",
             }
 
         # Fallback: maybe already authorized by concurrent browser tab
@@ -3082,7 +3258,7 @@ def ensure_feishu_auth(
             "ok": False,
             "status": "feishu_auth_failed",
             "step": "feishu_oauth",
-            "error": raw_combined[-400:] or "Unexpected response from lark-cli auth login",
+            "error": "飞书登录未返回有效授权请求，请检查应用配置或网络。",
         }
 
     return {
@@ -3090,7 +3266,6 @@ def ensure_feishu_auth(
         "status": "auth_timeout",
         "step": "feishu_oauth",
         "verification_url": last_url,
-        "device_code": last_device_code,
         "qr_path": last_qr_path,
         "error": "Timed out waiting for Feishu authorization.",
     }
@@ -3104,6 +3279,7 @@ def ensure_doubao_auth(
     """Ensure @bytedance/doubao-cli is installed and logged in on Apple Silicon, popping up QR & waiting."""
     info = probe_doubao_cli()
     if info.get("ready"):
+        (resolve_paths().data_dir / "authorization/doubao.png").unlink(missing_ok=True)
         return {"ok": True, "status": "already_ready", "doubao": info}
 
     arch = (platform.machine() or "").lower()
@@ -3117,11 +3293,8 @@ def ensure_doubao_auth(
         }
 
     if not info.get("installed"):
-        _progress_log("正在从公网源安装豆包工作 CLI（@bytedance/doubao-cli，免研发网络权限与 API Key）…")
-        installed_ok, detail = _npm_install_global(
-            "@bytedance/doubao-cli",
-            registries=("https://registry.npmjs.org/", "https://registry.npmmirror.com"),
-        )
+        _progress_log("正在安装豆包工作 CLI 官方签名包…")
+        installed_ok, detail = _install_native_tool("doubao")
         if not installed_ok:
             return {"ok": False, "status": "doubao_install_failed", "step": "doubao_install", "error": detail}
         info = probe_doubao_cli()
@@ -3130,7 +3303,7 @@ def ensure_doubao_auth(
                 "ok": False,
                 "status": "doubao_install_failed",
                 "step": "doubao_install",
-                "error": "doubao binary not found after npm install",
+                "error": "doubao binary not found after native installation",
             }
         if info.get("ready"):
             return {"ok": True, "status": "already_ready", "doubao": info}
@@ -3157,15 +3330,15 @@ def ensure_doubao_auth(
             opened_qr.append(qr_path)
             if Path(qr_path).is_file():
                 try:
-                    fallback_copy = "/tmp/focus_now_doubao_qr.png"
-                    shutil.copy2(qr_path, fallback_copy)
-                    last_qr_copy = fallback_copy
+                    fallback_copy = resolve_paths().data_dir / "authorization/doubao.png"
+                    _copy_atomic(Path(qr_path), fallback_copy)
+                    last_qr_copy = str(fallback_copy)
                 except OSError:
                     last_qr_copy = qr_path
             if allow_popup:
                 if open_on_desktop(qr_path, app="Preview"):
                     _progress_log(
-                        f"已在桌面「预览」弹出豆包工作登录二维码（{qr_path}），请用手机飞书扫码确认（如弹钥匙串请求请点「始终允许」），正在自动等待…"
+                        "已打开豆包工作登录二维码，请使用手机飞书扫码确认，正在等待…"
                     )
                 else:
                     popup_failed = True
@@ -3192,11 +3365,12 @@ def ensure_doubao_auth(
 
         refreshed = probe_doubao_cli()
         if refreshed.get("ready"):
-            if last_qr_copy and last_qr_copy.startswith("/tmp/focus_now_doubao_qr"):
+            if last_qr_copy and Path(last_qr_copy) == resolve_paths().data_dir / "authorization/doubao.png":
                 Path(last_qr_copy).unlink(missing_ok=True)
             return {"ok": True, "status": "authorized", "doubao": refreshed}
 
-        if timed_out or (rc != 0 and (deadline - time.monotonic()) > 15.0):
+        expired = any(word in " ".join(out_lines).lower() for word in ("expired", "过期", "超时"))
+        if (timed_out or expired) and (deadline - time.monotonic()) > 15.0:
             _progress_log("豆包工作登录二维码已过期，正在自动刷新并重新弹出…")
             continue
 
@@ -3205,7 +3379,7 @@ def ensure_doubao_auth(
             "status": "doubao_auth_failed",
             "step": "doubao_login",
             "qr_path": last_qr_copy,
-            "error": "\n".join(out_lines[-10:])[-400:] or f"doubao login exited with {rc}",
+            "error": f"豆包登录未完成（退出码 {rc}），请检查网络和登录权限。",
         }
 
     return {
@@ -3217,188 +3391,126 @@ def ensure_doubao_auth(
     }
 
 
+def _setup_failure(status: str, step: str, error: str, **extra: Any) -> int:
+    _progress_log(error)
+    print(json.dumps(dict(ok=False, action="setup", status=status, step=step, error=error, **extra), ensure_ascii=False))
+    return 2
+
+
+def _read_api_settings(args: argparse.Namespace) -> bool:
+    if args.api_key and (args.llm_provider != "openai" or (args.base_url and args.model)):
+        return True
+    if not sys.stdin.isatty() or not sys.stderr.isatty():
+        return False
+    _progress_log("此 Mac 需配置可用的模型服务，请在本机输入，密钥不会回显。")
+    try:
+        args.base_url = args.base_url or input("模型服务地址 > ").strip()
+        args.model = args.model or input("模型名称 > ").strip()
+        args.api_key = args.api_key or getpass.getpass("API Key > ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return False
+    url = urllib.parse.urlparse(args.base_url)
+    return bool(args.model and args.api_key and url.hostname and (
+        url.scheme == "https" or (url.scheme == "http" and url.hostname in {"localhost", "127.0.0.1", "::1"})
+    ))
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
-    """End-to-end idempotent installation, pop-up & wait authorization, configuration, startup, and verification."""
-    paths = resolve_paths(args.dist_repo)
+    paths = resolve_paths(_args_portal_base(args))
     paths.ensure_base_dirs()
-    warnings: list[str] = []
+    with acquire_updater_lock(paths) as locked:
+        if not locked:
+            return _setup_failure("busy", "lock", "已有安装或升级任务在运行，请等待它完成。")
+        return _setup_locked(paths, args)
 
-    # 1. Ensure release binary & venv are installed (idempotent)
-    installed_ver = get_installed_version(paths)
-    if not installed_ver or args.force:
-        _progress_log("正在下载并校验 Focus-Now 预编译安装包（自动多源回退）…")
-        install_res = _install_release(
-            paths,
-            manifest_url=args.manifest_url,
-            version=args.version,
-            mirror_base=args.mirror_base,
-            force=args.force,
-            no_launchagents=args.no_launchagents,
-            no_start=True,
-            no_client=args.no_client,
+
+def _setup_locked(paths: RuntimePaths, args: argparse.Namespace) -> int:
+    installed = get_installed_version(paths)
+    if args.require_idle and not idle_for_migration(paths):
+        return _setup_failure("busy", "migration", "存在未处理提醒或队列状态未知，已暂缓迁移。")
+    if not installed or args.force or args.manifest_url or (args.version and args.version != installed):
+        _progress_log("下载并校验 Focus-Now 安装包…")
+        release = _install_release(
+            paths, manifest_url=args.manifest_url, version=args.version, mirror_base=_args_portal_base(args),
+            force=args.force, no_launchagents=True, no_start=True, no_client=args.no_client, require_idle=args.require_idle,
         )
-        installed_ver = str(install_res["version"])
-
-    allow_popup = not args.no_popup
-    auth_timeout = max(20.0, float(args.auth_timeout))
-
-    # 2. Ensure Feishu 4 read-only IM scopes (pop up browser & wait until authorized)
-    feishu_res = ensure_feishu_auth(auth_timeout=auth_timeout, allow_popup=allow_popup)
-    if not feishu_res.get("ok"):
-        print(json.dumps({"ok": False, "action": "setup", **feishu_res}, ensure_ascii=False))
-        return 2
-    warnings.extend(feishu_res.get("warnings") or [])
-
-    # 3. Resolve & authorize Stage 2 LLM judge
-    requested_provider = str(args.llm_provider or "auto").strip().lower()
-    chosen_provider = requested_provider
-    llm_detail: dict[str, Any] = {}
-
-    if requested_provider in {"openai", "deepseek", "ark"}:
-        if not args.api_key and not (paths.config_dir / "llm.yaml").exists():
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "action": "setup",
-                        "status": "needs_openai_config",
-                        "step": "llm_config",
-                        "error": "Missing --api-key for OpenAI-compatible provider.",
-                    },
-                    ensure_ascii=False,
-                )
-            )
-            return 2
-        chosen_provider = requested_provider
-    elif requested_provider in {"traex", "traecli"}:
-        traex_info = probe_traex_cli()
-        if not traex_info.get("ready"):
-            print(
-                json.dumps(
-                    {
-                        "ok": False,
-                        "action": "setup",
-                        "status": "traex_not_ready",
-                        "step": "llm_config",
-                        "traex": traex_info,
-                        "error": "traex is not installed or logged in.",
-                    },
-                    ensure_ascii=False,
-                )
-            )
-            return 2
-        chosen_provider = "traex"
-        llm_detail = traex_info
+        installed = release["version"]
     else:
-        doubao_res = ensure_doubao_auth(auth_timeout=auth_timeout, allow_popup=allow_popup)
-        if doubao_res.get("ok"):
-            chosen_provider = "doubao"
-            llm_detail = doubao_res.get("doubao") or {}
-        elif requested_provider == "auto" and doubao_res.get("status") in {
-            "unsupported_arch",
-            "doubao_install_failed",
-        }:
-            traex_info = probe_traex_cli()
-            if traex_info.get("ready"):
-                chosen_provider = "traex"
-                llm_detail = traex_info
-            else:
-                print(
-                    json.dumps(
-                        {
-                            "ok": False,
-                            "action": "setup",
-                            "status": "needs_openai_config",
-                            "step": "llm_config",
-                            "doubao": doubao_res,
-                            "error": doubao_res.get("error") or "Doubao CLI unavailable; provide OpenAI-compatible API config.",
-                        },
-                        ensure_ascii=False,
-                    )
-                )
-                return 2
+        sync_install_tools(paths)
+    _activate_runtime(paths)
+    _ensure_node_for_wrappers()
+    auth = dict(auth_timeout=max(20.0, args.auth_timeout), allow_popup=not args.no_popup)
+    feishu = ensure_feishu_auth(**auth)
+    if not feishu["ok"]:
+        _progress_log(feishu.get("error") or "飞书授权尚未完成。")
+        print(json.dumps({"action": "setup", **feishu}, ensure_ascii=False))
+        return 2
+
+    existing = configured_provider(paths)
+    requested = args.llm_provider.strip().lower()
+    keep = bool(existing and (requested == "auto" or (
+        requested == existing and not any((args.api_key, args.base_url, args.model)))))
+    chosen = existing if keep else requested
+    if chosen in {"auto", "doubao", "doubao-cli", "doubao_cli"}:
+        result = ensure_doubao_auth(**auth)
+        if result["ok"]:
+            chosen = "doubao"
+        elif chosen == "auto" and result["status"] == "unsupported_arch":
+            chosen = "traex" if probe_traex_cli().get("ready") else "openai"
+        elif chosen == "auto" and result["status"] == "doubao_install_failed" and probe_traex_cli().get("ready"):
+            chosen = "traex"
         else:
-            print(json.dumps({"ok": False, "action": "setup", **doubao_res}, ensure_ascii=False))
+            _progress_log(result.get("error") or "豆包工作 CLI 尚未就绪。")
+            print(json.dumps({"action": "setup", **result}, ensure_ascii=False))
             return 2
 
-    # 4. Write identity & LLM config without overwriting personal profile/rules edits
-    _progress_log("正在同步飞书身份与模型配置…")
-    config_written = init_default_configs(
-        paths,
-        llm_provider=chosen_provider,
-        base_url=args.base_url,
-        api_key=args.api_key,
-        model=args.model,
-        force=False,
-        update_identity=True,
-        update_llm=True,
-    )
+    if chosen in {"traex", "traecli"} and not probe_traex_cli().get("ready"):
+        return _setup_failure("traex_not_ready", "llm_config", "请先登录已配置的 traex。")
+    if chosen not in {"traex", "traecli", "doubao"} and not keep:
+        args.llm_provider = chosen
+        if not _read_api_settings(args):
+            return _setup_failure("needs_openai_config", "llm_config",
+                                  "请在本机终端执行 ~/.focus-now/bin/focus-ctl setup --llm-provider openai 配置模型。")
 
-    # 5. Register LaunchAgents & start backend + macOS client
-    _progress_log("正在启动 Focus-Now 服务与菜单栏应用…")
-    use_launchd = (not args.no_launchagents) and platform.system() == "Darwin"
-    start_res = start_services(
-        paths,
-        use_launchagents=use_launchd,
-        start_client=not args.no_client,
-        verify_version=installed_ver,
-    )
+    identity = feishu["lark_cli"]
+    # Keep a user's chosen display name and YAML formatting on same-account reinstalls.
+    profile = paths.config_dir / "profile.yaml"
+    same_account = False
+    if profile.exists() and identity.get("open_id"):
+        value = re.search(r"(?m)^feishu_open_id:[ \t]*([^#\n]*)", profile.read_text())
+        same_account = bool(value and value.group(1).strip().strip("\"'") == identity["open_id"])
+    init_default_configs(paths, user_name=identity.get("user_name"), open_id=identity.get("open_id"),
+                         llm_provider=chosen, base_url=args.base_url, api_key=args.api_key, model=args.model,
+                         update_identity=not same_account, update_llm=not keep)
+    _progress_log("使用一条合成消息验证模型，不发送真实聊天内容…")
+    if not verify_model(paths):
+        return _setup_failure("model_unavailable", "model_probe", "模型实测未通过，请检查登录状态或模型配置。")
 
-    # 6. Pop welcome test capsule (unless suppressed)
-    capsule_ok = False
-    if not args.no_test_capsule and not args.no_client:
-        try:
-            now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-            msg_id = f"om_welcome_{int(time.time())}"
-            http_post_json(
-                paths.backend_ingest_url,
-                {
-                    "messages": [
-                        {
-                            "message_id": msg_id,
-                            "chat_id": "oc_focus_now_welcome",
-                            "chat_type": "p2p",
-                            "chat_name": "Focus-Now 注意力护盾",
-                            "sender_id": "ou_focus_now_welcome",
-                            "sender_name": "Focus-Now 护盾",
-                            "is_from_self": False,
-                            "kind": "text",
-                            "content": "欢迎使用 Focus-Now！重要消息会像这样无打扰弹出，非重要消息已自动静默放过。",
-                            "timestamp": now_iso,
-                        }
-                    ],
-                    "coalesce_window_seconds": 0.0,
-                    "override_decision": {
-                        "priority": "P1",
-                        "should_popup": True,
-                        "stage": "rule_engine",
-                        "summary": "Focus-Now 护盾已就绪！重要消息将无打扰弹出，其余消息自动静默交还飞书。",
-                        "reason": "安装完成欢迎验证提醒",
-                        "action_hint": "点击「知道了」即可收起胶囊",
-                    },
-                },
-                timeout=5.0,
-            )
-            capsule_ok = True
-        except Exception as exc:
-            warnings.append(f"欢迎胶囊触发失败（不影响护盾正常运行）：{exc}")
-
-    backend_health = start_res.get("backend") or {}
-    payload = {
-        "ok": True,
-        "action": "setup",
-        "status": "ready",
-        "version": installed_ver,
-        "feishu": feishu_res.get("lark_cli"),
-        "llm_provider": backend_health.get("llm_provider") or chosen_provider,
-        "llm_model": backend_health.get("llm_model") or args.model,
-        "llm_detail": llm_detail,
-        "configs": config_written,
-        "welcome_capsule_sent": capsule_ok,
-        "warnings": warnings,
-        "home": str(paths.home),
-    }
-    print(json.dumps(payload, ensure_ascii=False))
+    use_launchd = not args.no_launchagents and platform.system() == "Darwin"
+    _progress_log("启动菜单栏应用，等待飞书首次轮询和客户端连接…")
+    if args.require_idle and not idle_for_migration(paths):
+        return _setup_failure("busy", "migration", "有新提醒或队列状态未知，暂不重启，稍后再续跑。")
+    if use_launchd and _launchctl_is_loaded(UPDATER_LABEL):
+        # A foreground migration can replace a legacy job using the old distribution source.
+        # This is never called by the scheduled update worker.
+        _launchctl_bootout(UPDATER_LABEL)
+    start_services(paths, use_launchagents=use_launchd, start_client=not args.no_client, verify_version=installed)
+    issues = wait_until_ready(paths, installed, not args.no_client, use_launchd)
+    if issues:
+        return _setup_failure("not_ready", "health", "服务未就绪：" + "、".join(issues), issues=issues)
+    show = not args.no_test_capsule and not args.no_client
+    if show:
+        _write_private(paths.data_dir / "welcome.pending", installed)
+    if show and not verify_welcome(paths):
+        return _setup_failure("welcome_unconfirmed", "welcome", "客户端暂未确认欢迎胶囊已展示，请检查菜单栏连接。")
+    status = "ready" if show else "started"
+    if show:
+        (paths.data_dir / "welcome.pending").unlink(missing_ok=True)
+        _progress_log("Focus-Now Doctor (READY)  飞书、模型、客户端和欢迎胶囊验证通过。")
+    print(json.dumps({"ok": True, "action": "setup", "status": status, "version": installed,
+                      "llm_provider": chosen, "welcome_capsule_sent": show,
+                      "auto_update": use_launchd and load_updater_config(paths)["enabled"],
+                      "warnings": feishu.get("warnings", [])}, ensure_ascii=False))
     return 0
 
 
@@ -3412,8 +3524,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_install = sub.add_parser("install", help="Install Focus-Now from release manifest.")
     p_install.add_argument("--version", default=None, help="Specific SemVer version (default: latest release).")
     p_install.add_argument("--manifest-url", default=None, help="Override manifest.json URL or local path.")
-    p_install.add_argument("--mirror-base", default=None, help="Preferred portal/mirror base URL (e.g. intranet portal).")
-    p_install.add_argument("--dist-repo", default=None, help=f"GitHub dist repo (default: {DEFAULT_DIST_REPO}).")
+    p_install.add_argument("--portal-base", default=None, help=f"Intranet portal base URL (default: {DEFAULT_PORTAL_BASE}).")
+    p_install.add_argument("--mirror-base", default=None, help="Alias of --portal-base.")
+    p_install.add_argument("--dist-repo", default=None, help=argparse.SUPPRESS)
     p_install.add_argument("--force", action="store_true", help="Reinstall target release even if cached.")
     p_install.add_argument("--no-launchagents", action="store_true", help="Do not register macOS LaunchAgents.")
     p_install.add_argument("--no-start", action="store_true", help="Install files without starting services.")
@@ -3426,10 +3539,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_setup.add_argument("--version", default=None, help="Specific SemVer version (default: latest release).")
     p_setup.add_argument("--manifest-url", default=None, help="Override manifest.json URL or local path.")
-    p_setup.add_argument("--mirror-base", default=None, help="Preferred portal/mirror base URL.")
-    p_setup.add_argument("--dist-repo", default=None, help=f"GitHub dist repo (default: {DEFAULT_DIST_REPO}).")
+    p_setup.add_argument("--portal-base", default=None, help=f"Intranet portal base URL (default: {DEFAULT_PORTAL_BASE}).")
+    p_setup.add_argument("--mirror-base", default=None, help="Alias of --portal-base.")
+    p_setup.add_argument("--dist-repo", default=None, help=argparse.SUPPRESS)
+    p_setup.add_argument("--require-idle", action="store_true", help="Require empty active and snoozed queues before migration.")
     p_setup.add_argument("--force", action="store_true", help="Reinstall target release even if cached.")
-    p_setup.add_argument("--llm-provider", default="auto", help="auto | doubao | traex | openai | deepseek | ark")
+    p_setup.add_argument("--llm-provider", choices=("auto","doubao","traex","openai","deepseek","ark"), default="auto", help="auto | doubao | traex | openai | deepseek | ark")
     p_setup.add_argument("--base-url", default=None, help="OpenAI-compatible base URL.")
     p_setup.add_argument("--api-key", default=None, help="OpenAI-compatible API key.")
     p_setup.add_argument("--model", default=None, help="Model name override.")
@@ -3450,8 +3565,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--force", action="store_true", help="Force reinstall even if already at same version.")
     p_update.add_argument("--version", default=None, help="Target specific SemVer version.")
     p_update.add_argument("--manifest-url", default=None, help="Override manifest.json URL or local path.")
-    p_update.add_argument("--mirror-base", default=None, help="Preferred portal/mirror base URL.")
-    p_update.add_argument("--dist-repo", default=None, help="Override GitHub dist repo.")
+    p_update.add_argument("--portal-base", default=None, help="Override intranet portal base URL.")
+    p_update.add_argument("--mirror-base", default=None, help="Alias of --portal-base.")
+    p_update.add_argument("--dist-repo", default=None, help=argparse.SUPPRESS)
     p_update.add_argument("--no-launchagents", action="store_true", help="Use direct process restart mode.")
     p_update.add_argument("--no-client", action="store_true", help="Skip restarting FocusNow.app.")
     p_update.add_argument("--defer-retries", type=int, default=3, help="Retries when capsule is active.")
@@ -3460,7 +3576,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rollback = sub.add_parser("rollback", help="Roll back to the previous cached release.")
     p_rollback.add_argument("--version", default=None, help="Specific cached version to roll back to.")
-    p_rollback.add_argument("--dist-repo", default=None, help="Override dist repo.")
+    p_rollback.add_argument("--portal-base", default=None, help="Override intranet portal base URL.")
+    p_rollback.add_argument("--dist-repo", default=None, help=argparse.SUPPRESS)
     p_rollback.add_argument("--no-launchagents", action="store_true", help="Use direct process restart mode.")
     p_rollback.add_argument("--no-client", action="store_true", help="Skip restarting FocusNow.app.")
     p_rollback.set_defaults(func=cmd_rollback)
@@ -3493,7 +3610,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--base-url", default=None, help="OpenAI-compatible base URL.")
     p_init.add_argument("--api-key", default=None, help="OpenAI-compatible API key.")
     p_init.add_argument("--model", default=None, help="Model name override.")
-    p_init.add_argument("--dist-repo", default=None, help="Override GitHub dist repo.")
+    p_init.add_argument("--portal-base", default=None, help="Override intranet portal base URL.")
+    p_init.add_argument("--dist-repo", default=None, help=argparse.SUPPRESS)
     p_init.add_argument("--update-identity", action="store_true", help="Refresh only user_name & feishu_open_id in profile.yaml.")
     p_init.add_argument("--update-llm", action="store_true", help="Overwrite only llm.yaml without touching profile/rules.")
     p_init.add_argument("--force", action="store_true", help="Overwrite existing YAML configs.")
@@ -3518,7 +3636,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except FocusCtlError as exc:
+    except subprocess.TimeoutExpired:
+        print(json.dumps({"ok": False, "error": "操作超时，请检查网络后续跑。"}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    except (FocusCtlError, OSError, tarfile.TarError, ValueError) as exc:
         print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
         return 1
 

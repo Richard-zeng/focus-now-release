@@ -38,9 +38,9 @@
       <span class="nav-divider" aria-hidden="true"></span>
 
       <div class="nav-actions">
-        <a class="github-pill" data-repo-link href="https://github.com/Richard-zeng/focus-now-release" aria-label="查看 GitHub 公开分发库">
-          <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-          <span>v<span data-release-version>0.1.16</span></span>
+        <a class="github-pill" href="#install" aria-label="查看当前版本">
+          <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8 13.2 3.8v3.7c0 3.3-2.1 5.9-5.2 7.1-3.1-1.2-5.2-3.8-5.2-7.1V3.8L8 1.8Z"/><path d="m5.8 7.9 1.5 1.5 3.1-3.2"/></svg>
+          <span>v<span data-release-version>0.1.19</span></span>
         </a>
         <a class="btn btn-primary btn-sm" href="#install">安装到 Mac</a>
       </div>
@@ -63,11 +63,11 @@
           <div class="cta-left">
             <a class="btn btn-primary" href="#install">
               <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.5v8m0 0-3-3m3 3 3-3M3 13.2h10"/></svg>
-              <span>1 分钟安装到 Mac</span>
+              <span>安装到 Mac</span>
             </a>
-            <a class="btn btn-secondary" data-repo-link href="https://github.com/Richard-zeng/focus-now-release">
-              <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8a8 8 0 0 0 5.47 7.59c.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82a7.5 7.5 0 0 1 4 0c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
-              <span>GitHub 分发库</span>
+            <a class="btn btn-secondary" data-skill-link href="https://richard-zeng.github.io/focus-now-release/SKILL.md" target="_blank" rel="noopener">
+              <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 2.5h5.5L12.5 5.5v8a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"/><path d="M9.5 2.5v3h3M5.5 8.2h5M5.5 10.8h3.5"/></svg>
+              <span>查看安装指南</span>
             </a>
             <button class="also-trigger" type="button" data-quick-toggle aria-expanded="false">
               <span>复制安装口令</span>
@@ -85,7 +85,7 @@
               <div class="quick-pop-row">
                 <div class="quick-pop-head">在 macOS 终端一行命令直接安装</div>
                 <div class="quick-code-line">
-                  <code id="hero-term-cmd" data-terminal-command>curl -fsSL https://richard-zeng.github.io/focus-now-release/install.sh -o /tmp/focus-now-install.sh &amp;&amp; bash /tmp/focus-now-install.sh</code>
+                  <code id="hero-term-cmd" data-terminal-command>(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 https://richard-zeng.github.io/focus-now-release/install.sh -o "$f"; bash "$f")</code>
                   <button class="btn btn-secondary btn-sm" type="button" data-copy-target="#hero-term-cmd">复制命令</button>
                 </div>
               </div>
@@ -94,7 +94,7 @@
 
           <a class="announcement" href="#workflow">
             <span class="announcement-new">New</span>
-            <span>v<span data-release-version>0.1.16</span> · 一句话免卡点安装与授权自动续跑</span>
+            <span>v<span data-release-version>0.1.19</span> · 独立运行环境 · 授权后自动验证</span>
             <span class="announcement-arrow" aria-hidden="true">→</span>
           </a>
         </div>
@@ -107,7 +107,7 @@
           <button class="stage-tab" role="tab" aria-selected="false" aria-controls="stage-context" data-stage-tab="2">读懂前文语境</button>
           <button class="stage-tab" role="tab" aria-selected="false" aria-controls="stage-burst" data-stage-tab="3">连发追问自动合并</button>
           <button class="stage-tab" role="tab" aria-selected="false" aria-controls="stage-display" data-stage-tab="4">看着飞书时不弹窗</button>
-          <button class="stage-tab" role="tab" aria-selected="false" aria-controls="stage-install" data-stage-tab="5">1 分钟安装与自更新</button>
+          <button class="stage-tab" role="tab" aria-selected="false" aria-controls="stage-install" data-stage-tab="5">安装与自更新</button>
         </div>
 
         <div class="stage-bezel">
@@ -221,7 +221,7 @@
 
                   <div class="console-footer">
                     <strong>今日已静默过滤 128 条</strong>
-                    <span>v<span data-release-version>0.1.16</span></span>
+                    <span>v<span data-release-version>0.1.19</span></span>
                   </div>
                 </div>
 
@@ -399,7 +399,7 @@
                   <h3>一句口令装好，后续每 12 小时静默自更新</h3>
                   <ol class="setup-steps">
                     <li><b>1</b><span>把安装口令发给常用的 AI 编程助手，或在终端执行一行安装命令，全程无需安装 Xcode。</span></li>
-                    <li><b>2</b><span>自动复用本机飞书只读登录态，引导生成你的个人职责画像与关注名单。</span></li>
+                    <li><b>2</b><span>按提示完成飞书只读授权与模型登录。Apple Silicon 可用豆包工作，Intel 需要已登录的 traex 或兼容模型服务。</span></li>
                     <li><b>3</b><span>后台每 12 小时静默检查新版本，一旦健康自检异常自动回退到上一稳定版本。</span></li>
                   </ol>
                 </div>
@@ -409,7 +409,7 @@
                     <span class="traffic-dots"><i></i><i></i><i></i></span>
                     <span>focus-ctl doctor</span>
                   </div>
-                  <pre><span>$</span> curl -fsSL <b data-pages-install-url>https://richard-zeng.github.io/focus-now-release/install.sh</b> -o /tmp/focus-now-install.sh &amp;&amp; bash /tmp/focus-now-install.sh
+                  <pre><span>$</span> 安装源 <b data-pages-install-url>https://richard-zeng.github.io/focus-now-release/install.sh</b>
 
 <span>✓</span> 双架构原生应用 FocusNow.app 校验通过
 <span>✓</span> 飞书只读消息权限与模型通道已就绪
@@ -777,7 +777,7 @@
           </article>
           <article class="platform-col">
             <h3>自由切换语义判定模型</h3>
-            <p>默认接入本机豆包工作 CLI（全员免研发权限扫码即用），并兼容 traex、DeepSeek、火山方舟或本地 Ollama。</p>
+            <p>默认接入本机豆包工作 CLI（扫码即用），并兼容 traex、DeepSeek、火山方舟或本地 Ollama。</p>
             <a class="platform-link" href="#faq">查看运行要求 →</a>
           </article>
           <article class="platform-col">
@@ -814,7 +814,7 @@
           </details>
           <details>
             <summary>在 Mac 上安装需要装 Xcode 或自己配 Python 环境吗？<span></span></summary>
-            <p>完全不需要。安装包内置预编译好的 Apple Silicon 与 Intel 双架构原生应用（约 2 MB），运行环境在后台独立目录自动就绪，全程不会弹出系统 Xcode 安装提示。</p>
+            <p>安装器会自动获取独立运行环境，无需预装开发工具。请保持网络、飞书和模型服务可访问。Intel Mac 需要可用的 traex 或兼容模型服务。</p>
           </details>
           <details>
             <summary>每 12 小时自动更新会覆盖我配好的个人画像和特别关注人吗？<span></span></summary>
@@ -822,7 +822,7 @@
           </details>
           <details>
             <summary>平时不用 AI 编程助手，也能直接安装使用吗？<span></span></summary>
-            <p>可以。下方提供“终端一行命令安装”方式，粘贴到 macOS 终端回车即可完成下载、签名校验与环境自检，并给出清晰的启动提示。</p>
+            <p>可以。下方提供“终端一行命令安装”方式，粘贴到 macOS 终端回车即可完成下载与校验，再按提示授权。看到 READY 和欢迎胶囊后即可使用。</p>
           </details>
           <details>
             <summary>如果不想用了，怎么干净卸载？<span></span></summary>
@@ -837,7 +837,7 @@
       <div class="container closing-center">
         <h2 class="closing-h2">
           把整块专注时间还给自己。
-          <span>1 分钟装进你的 Mac 菜单栏。</span>
+          <span>装进你的 Mac 菜单栏。</span>
         </h2>
       </div>
 
@@ -859,16 +859,16 @@
           <div class="install-content" data-install-panel="terminal" hidden>
             <div>
               <span>打开 macOS「终端」，粘贴并回车即可完成下载校验与环境引导</span>
-              <code id="final-term-cmd" data-terminal-command>curl -fsSL https://richard-zeng.github.io/focus-now-release/install.sh -o /tmp/focus-now-install.sh &amp;&amp; bash /tmp/focus-now-install.sh</code>
+              <code id="final-term-cmd" data-terminal-command>(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 https://richard-zeng.github.io/focus-now-release/install.sh -o "$f"; bash "$f")</code>
             </div>
             <button class="copy-button" type="button" data-copy-target="#final-term-cmd">复制命令</button>
           </div>
 
           <div class="release-row">
-            <span>当前版本 <b>v<span data-release-version>0.1.16</span></b></span>
+            <span>当前版本 <b>v<span data-release-version>0.1.19</span></b></span>
             <span>更新日期 <b data-release-date>2026-12-21</b></span>
-            <a data-universal-link href="https://github.com/Richard-zeng/focus-now-release/releases/tag/v0.1.16">下载 Universal 安装包 ↗</a>
-            <a data-checksums-link href="https://github.com/Richard-zeng/focus-now-release/releases/tag/v0.1.16">SHA256 校验清单 ↗</a>
+            <a data-universal-link href="./releases/latest/FocusNow-0.1.19-macos-universal.tar.gz">仅下载客户端 ↗</a>
+            <a data-checksums-link href="./releases/latest/SHA256SUMS.txt">SHA256 校验清单 ↗</a>
           </div>
         </div>
       </div>
@@ -900,9 +900,9 @@
 
       <div class="footer-col">
         <strong>安装与分发</strong>
-        <a href="#install">1 分钟安装</a>
-        <a data-repo-link href="https://github.com/Richard-zeng/focus-now-release">GitHub 公开分发库</a>
-        <a data-release-link href="https://github.com/Richard-zeng/focus-now-release/releases">历史版本记录</a>
+        <a href="#install">安装</a>
+        <a data-skill-link href="https://richard-zeng.github.io/focus-now-release/SKILL.md" target="_blank" rel="noopener">AI 安装指南</a>
+        <a data-manifest-link href="./releases/latest/manifest.json" target="_blank" rel="noopener">版本校验清单</a>
         <a href="#faq">常见问题</a>
       </div>
 
@@ -917,7 +917,7 @@
 
     <div class="container footer-bottom">
       <span>Focus-Now · Personal Attention Shield for macOS</span>
-      <span data-footer-release>v0.1.16 · Universal Release</span>
+      <span data-footer-release>v0.1.19 · Universal Release</span>
     </div>
   </footer>
 

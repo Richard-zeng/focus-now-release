@@ -3,12 +3,12 @@
 **只把真正值得打断当下的飞书消息弹出到眼前，其余消息静默放过、不留痕，交还给飞书本身按你的节奏处理。**
 
 - **零“第二个飞书”负担**：没有未读收件箱、待办列表和小红点中心，仅保留菜单栏护盾操作台与右上角非抢焦动态胶囊；
-- **免 Xcode 秒级安装**：预编译通用架构（Apple Silicon + Intel）`FocusNow.app` 仅约 2 MB，后端由 `uv` 自动托管隔离 Python 环境；
+- **免 Xcode 安装**：预编译通用架构（Apple Silicon + Intel）`FocusNow.app` 仅约 2 MB，后端由 `uv` 自动托管隔离 Python 环境；
 - **12 小时静默自动更新**：后台定时静默检查正式 Release，避开正在查看的提醒胶囊原子切换版本，健康校验失败自动回滚，绝不覆盖你的个人配置。
 
 ---
 
-## 1 分钟安装（直接粘贴给你的 AI 助手）
+## 一键安装（直接粘贴给你的 AI 助手）
 
 把下面这句口令复制到任意支持终端的 AI 工具中（**Trae / Claude Code / Codex / Antigravity / Cursor / OpenClaw**），AI 会全程帮你完成安装、飞书只读授权、模型接入和首弹验证：
 
@@ -16,7 +16,15 @@
 按 https://richard-zeng.github.io/focus-now-release/SKILL.md 一口气在本机装好并启动 Focus-Now，中途遇到授权弹窗后直接等我完成并继续。
 ```
 
-> 装完即刻用通用默认画像生效并弹出一条欢迎测试胶囊；之后随时对 AI 说「帮我定制 Focus-Now 画像和关注人」即可进一步调优。
+终端安装和从旧版迁移使用同一条命令。
+
+```bash
+(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 https://richard-zeng.github.io/focus-now-release/install.sh -o "$f"; bash "$f")
+```
+
+按弹窗完成飞书和模型授权。安装包与独立运行环境从官方发布源获取，模型和飞书仍需各自的在线服务。Apple Silicon 支持豆包工作，Intel 可复用已登录的 traex 或通过本机终端配置兼容 API。自检只提交合成消息。看到 READY 和欢迎胶囊后即可使用。
+
+授权被中断时执行 `~/.focus-now/bin/focus-ctl setup`。旧版若仍在访问原发布源，直接执行上面的安装命令，会保留已有个人配置并迁移更新源。
 
 ---
 

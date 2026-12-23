@@ -7,15 +7,13 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
 const fallbackMeta = {
-  version: "0.1.16",
-  published_at: "2026-12-21T12:00:00Z",
-  dist_repo: "Richard-zeng/focus-now-release",
-  pages_url: "https://richard-zeng.github.io/focus-now-release/",
-  release_url: "https://github.com/Richard-zeng/focus-now-release/releases/tag/v0.1.16",
+  version: "0.1.19",
+  published_at: "2026-12-21T12:05:00Z",
+  portal_url: "https://richard-zeng.github.io/focus-now-release/",
   assets: {},
 };
 
-function resolvePortalBase(pagesUrl) {
+function resolvePortalBase(defaultPortalUrl) {
   const { protocol, hostname, href } = window.location;
   const isRemoteHttp =
     (protocol === "https:" || protocol === "http:") &&
@@ -23,7 +21,7 @@ function resolvePortalBase(pagesUrl) {
     hostname !== "localhost" &&
     hostname !== "127.0.0.1";
   if (!isRemoteHttp) {
-    return pagesUrl;
+    return defaultPortalUrl;
   }
   return new URL("./", href).href.replace(/\/?$/, "/");
 }
@@ -39,31 +37,31 @@ async function loadReleaseMeta() {
   }
 
   const version = String(meta.version || fallbackMeta.version).replace(/^v/, "");
-  const repoUrl = `https://github.com/${meta.dist_repo}`;
-  const pagesUrl = String(meta.pages_url || fallbackMeta.pages_url).replace(/\/?$/, "/");
-  const portalBase = resolvePortalBase(pagesUrl);
-  const releaseUrl = meta.release_url || `${repoUrl}/releases/tag/v${version}`;
+  const defaultPortalUrl = String(meta.portal_url || fallbackMeta.portal_url).replace(/\/?$/, "/");
+  const portalBase = resolvePortalBase(defaultPortalUrl);
   const universal = meta.assets?.macos_app?.universal ||
     Object.values(meta.assets?.macos_app || {})[0];
   const checksums = meta.assets?.checksums;
   const universalHref = universal?.filename
     ? `${portalBase}releases/latest/${universal.filename}`
-    : (universal?.url || releaseUrl);
+    : `${portalBase}releases/latest/FocusNow-${version}-macos-universal.tar.gz`;
   const checksumsHref = checksums?.filename
     ? `${portalBase}releases/latest/${checksums.filename}`
-    : (checksums?.url || releaseUrl);
+    : `${portalBase}releases/latest/SHA256SUMS.txt`;
+  const manifestHref = `${portalBase}releases/latest/manifest.json`;
+  const skillHref = `${portalBase}SKILL.md`;
 
   $$("[data-release-version]").forEach((node) => { node.textContent = version; });
-  $$("[data-repo-link]").forEach((node) => { node.href = repoUrl; });
-  $$("[data-release-link]").forEach((node) => { node.href = `${repoUrl}/releases`; });
   $$("[data-footer-release]").forEach((node) => { node.textContent = `v${version} · Universal Release`; });
   $$("[data-release-date]").forEach((node) => {
     node.textContent = String(meta.published_at || "").slice(0, 10) || "最新发布";
   });
   $$("[data-universal-link]").forEach((node) => { node.href = universalHref; });
   $$("[data-checksums-link]").forEach((node) => { node.href = checksumsHref; });
+  $$("[data-manifest-link]").forEach((node) => { node.href = manifestHref; });
+  $$("[data-skill-link]").forEach((node) => { node.href = skillHref; });
 
-  const terminalCommand = `curl -fsSL ${portalBase}install.sh -o /tmp/focus-now-install.sh && bash /tmp/focus-now-install.sh`;
+  const terminalCommand = `(set -e; f=$(mktemp); trap 'rm -f "$f"' EXIT; curl -fsSL --retry 3 --connect-timeout 10 --max-time 60 ${portalBase}install.sh -o "$f"; bash "$f")`;
   const aiCommand = `按 ${portalBase}SKILL.md 一口气在本机装好并启动 Focus-Now，中途遇到授权弹窗后直接等我完成并继续。`;
   $$("[data-terminal-command]").forEach((node) => { node.textContent = terminalCommand; });
   $$("[data-ai-command]").forEach((node) => { node.textContent = aiCommand; });
